@@ -374,7 +374,28 @@ Behavior details:
 
 ## Mention Gating
 
-By default, Hermes only responds in streams when it is @mentioned. This prevents the bot from processing every message in a busy stream.
+By default, Hermes checks the **triggering stream message**, not earlier messages
+in the topic. Use one of these addresses:
+
+- Select the bot in Zulip's mention picker. Both `@**Hermes Bot**` and
+  `@**Hermes Bot|42**` work if Zulip resolves them to the authenticated bot's
+  user ID (42 in this example). A matching display name alone isn't enough.
+- Use `@all` or `@everyone`. Hermes keeps its existing broadcast policy so
+  additional broadcasts like `@channel`, `@stream` and `@topic` don't wake
+  the bot. Zulip's native wildcards are lowercase, so `@ALL` doesn't count.
+- Write `@` followed by the bot's full email address, for example
+  `@hermes-bot@example.com`, as a whole address in prose. This legacy form
+  works even without a Zulip mention notification.
+
+A group-only mention can notify the bot without addressing it personally. Hermes
+checks what Zulip rendered, so a group notification alone isn't enough. Silent
+mentions, quotations and code don't count as active addresses either.
+
+Hermes skips obvious non-candidates. For each remaining candidate it makes two
+extra requests to your Zulip server: one for server settings and one to render
+that message. It doesn't retry these requests. If verification fails, Hermes logs
+a warning and skips the message. Restore connectivity or authentication, then
+resend the message. DMs and free-response streams don't need this verification.
 
 ### Disabling Mention Requirement
 
@@ -418,7 +439,8 @@ Charlie: We can use Alembic for that
 **Key properties:**
 
 - **Survives disconnects** — uses Zulip as the source of truth via REST API, not the event queue. If the bot was offline for an hour, it still sees what happened.
-- **On-demand** — only fetches when @mentioned (or in free-response streams). Zero overhead on unmentioned messages.
+- **On-demand** — Hermes fetches context only after the message passes the
+  mention check or bypasses it in a free-response stream.
 - **No local storage** — context is fetched fresh each time, never persisted between turns.
 - **Privacy-preserving** — the bot only reads the stream+topic when explicitly summoned. It never silently observes or stores messages.
 - **Bot's own messages skipped** — the bot filters itself out of the context so it doesn't see its own previous responses.
@@ -596,9 +618,10 @@ line.
 
 ### Bot ignores stream messages
 
-**Cause**: `ZULIP_REQUIRE_MENTION` is `true` (the default) and the bot isn't @mentioned.
-
-**Fix**: Either @mention the bot (e.g., `@**Hermes Agent** hello`), or add the stream to `ZULIP_FREE_RESPONSE_STREAMS`, or set `ZULIP_REQUIRE_MENTION=false`.
+With `ZULIP_REQUIRE_MENTION=true` (the default), check the [accepted addresses](#mention-gating).
+If the gateway logged a mention render failure, restore connectivity or
+authentication and resend the message.
+To allow unaddressed messages in a specific stream, add it to `ZULIP_FREE_RESPONSE_STREAMS`.
 
 ### "zulip package not installed" on startup
 

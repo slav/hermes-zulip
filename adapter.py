@@ -52,6 +52,7 @@ from gateway.platforms._shared import (
 
 from .attachments import download_zulip_upload, extract_upload_paths
 from .credentials import client_tls_kwargs, config_flag, config_number, config_text, httpx_verify
+from .mentions import render_mentions
 
 logger = logging.getLogger(__name__)
 
@@ -806,14 +807,14 @@ class ZulipAdapter(BasePlatformAdapter):
         return zulip.Client(**kwargs)
 
     def _close_zulip_http_session(self, client: Any) -> None:
-        """Abort an in-flight long-poll by closing the SDK's requests session."""
+        """Close an ephemeral client session or abort an in-flight long-poll."""
         session = getattr(client, "session", None) if client is not None else None
         if session is None:
             return
         try:
             session.close()
-        except Exception:
-            logger.debug("Zulip: error closing HTTP session", exc_info=True)
+        except Exception as exc:
+            logger.debug("Zulip: error closing HTTP session (%s)", type(exc).__name__)
 
     def _dispatch_zulip_event(self, event: dict[str, Any], generation: int) -> None:
         """Drop events from a retired reader, even if ``_closing`` was cleared."""
@@ -2548,16 +2549,6 @@ class ZulipAdapter(BasePlatformAdapter):
             if await self._consume_model_picker_reply(chat_id, content, sender_email):
                 return
 
-            # Check for @mention of the bot in stream messages.
-            # DMs are always processed.
-            mention_patterns = [
-                f"@**{self._bot_full_name}**",
-                f"@{self._bot_email}",
-                # Zulip wildcard mentions that should wake the bot.
-                "@**all**",
-                "@**everyone**",
-            ]
-
             # Determine if this stream requires a mention.
             require_mention = self._require_mention
             if require_mention and self._free_response_streams:
@@ -2569,11 +2560,10 @@ class ZulipAdapter(BasePlatformAdapter):
                     require_mention = False
 
             if require_mention:
-                has_mention = any(
-                    pattern.lower() in content.lower()
-                    for pattern in mention_patterns
-                )
-                if not has_mention:
+                # A live event's empty flags veto even a conflicting history entry.
+                flags = raw_event.get("flags", message.get("flags"))
+                mentions = await render_mentions(self, content, msg_id, flags)
+                if mentions is None or not mentions.triggered:
                     logger.debug(
                         "Zulip: skipping stream message without @mention "
                         "(stream=%s, topic=%s)",
