@@ -34,6 +34,7 @@ import random
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -320,6 +321,16 @@ def _build_zform_widget_content(heading: str, choices: list[dict[str, Any]]) -> 
         },
         ensure_ascii=False,
     )
+
+
+def _approval_command_block(command: str) -> str:
+    return f"```\n{command}\n```"
+
+
+@dataclass
+class _ApprovalDelivery:
+    fenced_command: str
+    result: Optional[SendResult] = None
 
 
 def _format_approval_zform_heading(command: str, description: str = "") -> str:
@@ -983,7 +994,11 @@ class ZulipAdapter(BasePlatformAdapter):
             else:
                 return result
 
-        return SendResult(success=True, message_id=last_id)
+        result = SendResult(success=True, message_id=last_id)
+        delivery = (metadata or {}).get("_zulip_approval_delivery")
+        if isinstance(delivery, _ApprovalDelivery) and formatted == delivery.fenced_command:
+            delivery.result = result
+        return result
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Return chat name and type (dm/stream)."""
@@ -1234,6 +1249,24 @@ class ZulipAdapter(BasePlatformAdapter):
             widget_content=widget_content,
         )
 
+    async def send_exec_approval(
+        self,
+        chat_id: str,
+        command: str,
+        session_key: str,
+        description: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> SendResult:
+        # Hermes shallow-copies metadata for the pre-send. Share a receipt with
+        # that send, never with another approval using the same caller metadata.
+        delivery = _ApprovalDelivery(_approval_command_block(command))
+        metadata = {**(metadata or {}), "_zulip_approval_delivery": delivery}
+        return await super().send_exec_approval(
+            chat_id, command, session_key, description, metadata, *args, **kwargs
+        )
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render a dangerous-command approval prompt as Zulip zform buttons.
 
@@ -1246,13 +1279,15 @@ class ZulipAdapter(BasePlatformAdapter):
         How it works:
             Zulip zform buttons do not deliver hidden callback payloads.  They
             send visible replies. Map only the actions Hermes supplies to
-            the same commands as the text fallback. Hermes decides which
-            approvals are permitted and resolves the replies.
+            the same commands as the text fallback. ``approval.gate`` resolves
+            those replies.
 
-            Send the command or the gateway's Deny-only notice separately
-            so the widget cannot truncate it. Only offer choices after that
-            message succeeds.
+            After a full gateway pre-send, reply to its last chunk with the
+            reason. Otherwise include the command with the reason. Deny-only
+            prompts keep the gateway notice instead. Only send choices once
+            the preceding message succeeds.
         """
+        receipt = None
         if prompt.choices == ["deny"]:
             # Hermes could not show the full command. Keep its notice, not a retry.
             command_body = prompt.text
@@ -1267,15 +1302,18 @@ class ZulipAdapter(BasePlatformAdapter):
             else:
                 heading_line = "⚠️ **Command Approval Required**"
                 scope_note = ""
-            command_body = (
-                f"{heading_line}\n\n"
-                f"```\n{prompt.command}\n```\n"
-                f"Reason: {prompt.description}{scope_note}"
+            delivery = (prompt.metadata or {}).get("_zulip_approval_delivery")
+            if isinstance(delivery, _ApprovalDelivery):
+                receipt = delivery.result
+            script = (
+                "" if receipt is not None else f"{_approval_command_block(prompt.command)}\n"
             )
+            command_body = f"{heading_line}\n\n{script}Reason: {prompt.description}{scope_note}"
 
         command_result = await self.send(
             chat_id=prompt.chat_id,
             content=command_body,
+            reply_to=receipt.message_id if receipt is not None else None,
             metadata=prompt.metadata,
         )
         if not command_result.success:
