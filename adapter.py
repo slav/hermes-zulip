@@ -1245,33 +1245,34 @@ class ZulipAdapter(BasePlatformAdapter):
 
         How it works:
             Zulip zform buttons do not deliver hidden callback payloads.  They
-            send visible replies, so the zform choices are exactly the text
-            commands the existing approval handler already accepts
-            (``/approve``, optional ``/approve session`` / ``/approve always``,
-            and ``/deny``).  The resolver remains session-scoped in
-            ``tools.approval`` just like the plain-text fallback.
+            send visible replies. Map only the actions Hermes supplies to
+            the same commands as the text fallback. Hermes decides which
+            approvals are permitted and resolves the replies.
 
-            The full command is sent as its own message first so long scripts
-            stay readable.  The zform choices are then attached to a short
-            follow-up that replies to that command message.
+            Send the command or the gateway's Deny-only notice separately
+            so the widget cannot truncate it. Only offer choices after that
+            message succeeds.
         """
-        if prompt.smart_denied:
-            heading_line = "⚠️ **Smart DENY — owner override for one operation:**"
-            scope_note = (
-                "\n\n**Smart DENY:** owner override applies to this one operation only."
-            )
+        if prompt.choices == ["deny"]:
+            # Hermes could not show the full command. Keep its notice, not a retry.
+            command_body = prompt.text
+            heading = "Only Deny is available"
         else:
-            heading_line = "⚠️ **Command Approval Required**"
-            scope_note = ""
+            heading = _format_approval_zform_heading(prompt.command, prompt.description)
+            if prompt.smart_denied:
+                heading_line = "⚠️ **Smart DENY — owner override for one operation:**"
+                scope_note = (
+                    "\n\n**Smart DENY:** owner override applies to this one operation only."
+                )
+            else:
+                heading_line = "⚠️ **Command Approval Required**"
+                scope_note = ""
+            command_body = (
+                f"{heading_line}\n\n"
+                f"```\n{prompt.command}\n```\n"
+                f"Reason: {prompt.description}{scope_note}"
+            )
 
-        # Full command in its own message so long scripts stay readable and are
-        # not trimmed to keep a widget attached.  Chunked sends leave reply_to
-        # pointing at the last chunk.
-        command_body = (
-            f"{heading_line}\n\n"
-            f"```\n{prompt.command}\n```\n"
-            f"Reason: {prompt.description}{scope_note}"
-        )
         command_result = await self.send(
             chat_id=prompt.chat_id,
             content=command_body,
@@ -1293,15 +1294,14 @@ class ZulipAdapter(BasePlatformAdapter):
                 }
             )
 
-        if len(text_choices) == 2:
-            choice_help = f"{text_choices[0]} or {text_choices[1]}"
+        if len(text_choices) <= 2:
+            choice_help = " or ".join(text_choices)
         else:
             choice_help = ", ".join(text_choices[:-1]) + f", or {text_choices[-1]}"
         prompt_body = (
             "Use the buttons below, or reply with "
             f"{choice_help}."
         )
-        heading = _format_approval_zform_heading(prompt.command, prompt.description)
         return await self._send_zform_choices(
             chat_id=prompt.chat_id,
             content=prompt_body,
@@ -1879,7 +1879,13 @@ class ZulipAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
-        send_client = self._build_send_client()
+        # The SDK fetches server settings during construction. A failed chunk
+        # must reach the gateway as a SendResult so it can offer Deny only.
+        try:
+            send_client = self._build_send_client()
+        except Exception as exc:
+            logger.error("Zulip: send client setup failed (%s)", type(exc).__name__)
+            return SendResult(success=False, error="Could not initialize Zulip send client")
 
         parsed = _parse_stream_chat_id(chat_id)
         if parsed:
@@ -1894,7 +1900,11 @@ class ZulipAdapter(BasePlatformAdapter):
             named_stream = _parse_stream_name_topic(chat_id)
             if named_stream:
                 stream_name, topic = named_stream
-                result = send_client.get_stream_id(stream_name)
+                try:
+                    result = send_client.get_stream_id(stream_name)
+                except Exception as exc:
+                    logger.error("Zulip: stream lookup failed (%s)", type(exc).__name__)
+                    return SendResult(success=False, error="Could not resolve Zulip stream")
                 if result.get("result") != "success":
                     return SendResult(
                         success=False,
