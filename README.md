@@ -67,7 +67,21 @@ The longer behavior notes copied from the PR's user guide are in
 `docs/setup.md`. The install section there still describes the old in-tree
 extra. Ignore that part.
 
+### Approval prompts
+
+Approval commands stay literal regardless of `ZULIP_CONVERT_MATH`. The adapter
+may shorten the reason with `…` to keep the command and any owner-override
+notice intact.
+
 ## Tests
+
+**Approval compatibility.** Offline tests on unmodified Hermes `v0.23.6` and
+`08f51a25` registered this checkout with `PluginManager` before running pytest.
+Neither host re-exports `code_fence` from `gateway.platforms.base`. Both send
+full commands ahead of truncated previews, except that they refuse to pre-send
+commands containing three consecutive backticks. In that case, or if a chunk
+fails, the adapter keeps the gateway's Deny-only notice without retrying.
+The tests inspect Zulip SDK requests, not rendering in a live client.
 
 ```bash
 HERMES_AGENT_REPO=~/.hermes/hermes-agent PYTHONPATH=$HERMES_AGENT_REPO python -m pytest -q

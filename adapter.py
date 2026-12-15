@@ -46,6 +46,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.platforms.base_exec_approval import code_fence, fit_fenced
 from gateway.platforms._shared import (
     apply_yaml_bridge,
     seed_extra_from_env,
@@ -324,12 +325,57 @@ def _build_zform_widget_content(heading: str, choices: list[dict[str, Any]]) -> 
 
 
 def _approval_command_block(command: str) -> str:
-    return f"```\n{command}\n```"
+    fence = code_fence(command)
+    return f"{fence}\n{command}\n{fence}"
+
+
+def _approval_command_chunks(command: str) -> list[str]:
+    """Split without the prose chunker's whitespace stripping or fixed-width fences."""
+    block = _approval_command_block(command)
+    if len(block) <= MAX_MESSAGE_LENGTH:
+        return [block]
+
+    # Reserve the two fence newlines and a counter outside the block. The
+    # number of parts cannot exceed the number of characters in the command.
+    counter = f"\n({len(command)}/{len(command)})"
+    budget = MAX_MESSAGE_LENGTH - len(counter) - 2
+    blocks = []
+    start = 0
+    while start < len(command):
+        window = command[start : start + budget]
+        part, fence = fit_fenced(
+            window, lambda fence: window[: max(0, budget - 2 * len(fence))]
+        )
+        if start + len(part) < len(command):
+            newline = part.rfind("\n", len(part) // 2)
+            if newline >= 0:
+                part = part[: newline + 1]
+        blocks.append(f"{fence}\n{part}\n{fence}")
+        start += len(part)
+    return [f"{block}\n({i}/{len(blocks)})" for i, block in enumerate(blocks, 1)]
+
+
+def _approval_body_chunks(
+    heading: str, command: Optional[str], reason: str, scope_note: str
+) -> list[str]:
+    blocks = _approval_command_chunks(command) if command is not None else []
+    script = f"{blocks[0]}\n" if blocks else ""
+    prefix = f"{heading}\n\n{script}Reason: "
+    chunks = []
+    if len(blocks) > 1 or len(prefix) + len(scope_note) >= MAX_MESSAGE_LENGTH:
+        # Give a full-sized command its own message rather than splitting a fence.
+        chunks = [heading, *blocks]
+        prefix = "Reason: "
+    budget = MAX_MESSAGE_LENGTH - len(prefix) - len(scope_note)
+    if len(reason) > budget:
+        # A clipped reason must not leave an open fence around the scope note.
+        reason = " ".join(reason[: budget - 1].splitlines()) + "…"
+    return [*chunks, f"{prefix}{reason}{scope_note}"]
 
 
 @dataclass
 class _ApprovalDelivery:
-    fenced_command: str
+    command: str
     result: Optional[SendResult] = None
 
 
@@ -689,7 +735,7 @@ class ZulipAdapter(BasePlatformAdapter):
     """Gateway adapter for Zulip (cloud or self-hosted)."""
 
     SUPPORTS_MESSAGE_EDITING = True
-    splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
+    splits_long_messages = True  # Approval scripts need lossless chunks, unlike prose.
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("zulip"))
@@ -976,11 +1022,27 @@ class ZulipAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
+        delivery = (metadata or {}).get("_zulip_approval_delivery")
+        if isinstance(delivery, _ApprovalDelivery) and content == _approval_command_block(
+            delivery.command
+        ):
+            chunks = _approval_command_chunks(delivery.command)
+            result = await self._send_chunks(chat_id, chunks, reply_to, metadata)
+            if result.success:
+                delivery.result = result
+            return result
+
+        chunks = self.truncate_message(self.format_message(content), MAX_MESSAGE_LENGTH)
+        return await self._send_chunks(chat_id, chunks, reply_to, metadata)
+
+    async def _send_chunks(
+        self,
+        chat_id: str,
+        chunks: list[str],
+        reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
         outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
-
-        formatted = self.format_message(content)
-        chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH)
-
         last_id = None
         for chunk in chunks:
             result = await asyncio.to_thread(
@@ -994,11 +1056,7 @@ class ZulipAdapter(BasePlatformAdapter):
             else:
                 return result
 
-        result = SendResult(success=True, message_id=last_id)
-        delivery = (metadata or {}).get("_zulip_approval_delivery")
-        if isinstance(delivery, _ApprovalDelivery) and formatted == delivery.fenced_command:
-            delivery.result = result
-        return result
+        return SendResult(success=True, message_id=last_id)
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         """Return chat name and type (dm/stream)."""
@@ -1261,7 +1319,7 @@ class ZulipAdapter(BasePlatformAdapter):
     ) -> SendResult:
         # Hermes shallow-copies metadata for the pre-send. Share a receipt with
         # that send, never with another approval using the same caller metadata.
-        delivery = _ApprovalDelivery(_approval_command_block(command))
+        delivery = _ApprovalDelivery(str(command or ""))
         metadata = {**(metadata or {}), "_zulip_approval_delivery": delivery}
         return await super().send_exec_approval(
             chat_id, command, session_key, description, metadata, *args, **kwargs
@@ -1290,7 +1348,7 @@ class ZulipAdapter(BasePlatformAdapter):
         receipt = None
         if prompt.choices == ["deny"]:
             # Hermes could not show the full command. Keep its notice, not a retry.
-            command_body = prompt.text
+            chunks = self.truncate_message(prompt.text, MAX_MESSAGE_LENGTH)
             heading = "Only Deny is available"
         else:
             heading = _format_approval_zform_heading(prompt.command, prompt.description)
@@ -1305,14 +1363,16 @@ class ZulipAdapter(BasePlatformAdapter):
             delivery = (prompt.metadata or {}).get("_zulip_approval_delivery")
             if isinstance(delivery, _ApprovalDelivery):
                 receipt = delivery.result
-            script = (
-                "" if receipt is not None else f"{_approval_command_block(prompt.command)}\n"
+            chunks = _approval_body_chunks(
+                heading_line,
+                None if receipt is not None else prompt.command,
+                prompt.description,
+                scope_note,
             )
-            command_body = f"{heading_line}\n\n{script}Reason: {prompt.description}{scope_note}"
 
-        command_result = await self.send(
+        command_result = await self._send_chunks(
             chat_id=prompt.chat_id,
-            content=command_body,
+            chunks=chunks,
             reply_to=receipt.message_id if receipt is not None else None,
             metadata=prompt.metadata,
         )
