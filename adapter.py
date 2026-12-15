@@ -2389,10 +2389,13 @@ class ZulipAdapter(BasePlatformAdapter):
         # catch-up is disabled), so the next (re-)register resumes from here.
         self._advance_catchup_watermark(message)
 
-        # Filter self-messages.
+        # Ignore self-messages and native Zulip notices before they start agent turns.
         sender_email = message.get("sender_email", "")
         sender_id = message.get("sender_id", -1)
-        if sender_email == self._bot_email or sender_id == self._bot_user_id:
+        if (
+            sender_email in (self._bot_email, "notification-bot@zulip.com")
+            or sender_id == self._bot_user_id
+        ):
             return
 
         # Schedule async processing on the main event loop.
