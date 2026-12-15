@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-import time
-import uuid
 from dataclasses import replace
-from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -69,24 +66,17 @@ def _load_zulip_tool_config() -> tuple[str, str, str, Any, Any]:
     return site_url, bot_email, api_key, config, send_config
 
 
-def _session_db_for_profile(profile: Optional[str]):
-    """Open the SessionDB inbound recovery will look in.
-
-    Multiplexed named profiles live under ``profiles/<name>/state.db``.
-    Seeding the ambient store splits one session identity across two files.
-    """
-    from hermes_state import SessionDB
+def _persistence_for_profile(profile: Optional[str]):
+    """Open the store used by inbound recovery, never an ambient substitute."""
+    from persistence_assembly import open_persistence, profile_scope
 
     if not profile:
-        return SessionDB()
+        return open_persistence(profile_scope())
     from hermes_cli.profiles import get_profile_dir, profile_exists
 
     if not profile_exists(profile):
-        raise RuntimeError(
-            f"profile {profile!r} has no resolvable home; "
-            "refusing to seed into the ambient store"
-        )
-    return SessionDB(db_path=Path(get_profile_dir(profile)) / "state.db")
+        raise RuntimeError("The receiving profile is unavailable")
+    return open_persistence(profile_scope(home=get_profile_dir(profile)))
 
 
 def _seed_topic_session(
@@ -103,6 +93,11 @@ def _seed_topic_session(
 ) -> str:
     """Create/reuse the inbound topic session and record the sent seed text."""
     from gateway.session import SessionSource, build_session_key
+    from gateway.session_context import bound_session_key
+    from persistence import SessionId
+    from persistence.conversation.messages import NewMessage
+    from session_keys import profile_from_session_key
+    from session_rules.session_ids import new_session_id
 
     source = SessionSource(
         platform=_zulip_platform(),
@@ -114,52 +109,46 @@ def _seed_topic_session(
         chat_topic=topic,
         profile=profile,
     )
+    # Boot settles multiplexing; a secondary's config reload can omit that verdict.
+    route_profile = profile_from_session_key(bound_session_key()) if profile else None
+    if route_profile is None and getattr(config, "multiplex_profiles", False):
+        route_profile = profile
     session_key = build_session_key(
         source,
         group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
         thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
-        profile=profile if getattr(config, "multiplex_profiles", False) else None,
+        profile=route_profile,
     )
-    db = _session_db_for_profile(
-        profile if getattr(config, "multiplex_profiles", False) else None
-    )
-    existing = db.find_latest_gateway_session_for_peer(
-        source="zulip",
+    peer = dict(
+        source=source.platform.value,
         user_id=user_email,
         session_key=session_key,
         chat_id=source.chat_id,
         chat_type=source.chat_type,
     )
-    if existing:
-        session_id = str(existing["id"])
-        db.reopen_session(session_id)
-    else:
-        session_id = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-        db.create_session(
+    with _persistence_for_profile(profile) as store:
+        existing = store.routing.latest_session_for_peer(**peer)
+        # Reopen only the exact key: tuple fallback can cross profile namespaces.
+        if existing and existing.session.session_key == session_key:
+            session_id = existing.session.session_id
+            store.sessions.reopen(session_id)
+        else:
+            session_id = SessionId(new_session_id(hex_len=8))
+            # Registering a new peer inserts the session with its full routing identity.
+            store.routing.record_session_peer(
+                session_id,
+                **peer,
+                display_name=stream_name,
+                origin_json=json.dumps(source.to_dict()),
+            )
+        store.messages.append(
             session_id,
-            "zulip",
-            user_id=user_email,
-            session_key=session_key,
-            chat_id=source.chat_id,
-            chat_type=source.chat_type,
+            NewMessage(
+                role="user",
+                content=f"{_SESSION_SEED_PREFIX}\n{message}",
+                platform_message_id=message_id,
+            ),
         )
-        db.record_gateway_session_peer(
-            session_id,
-            source="zulip",
-            user_id=user_email,
-            session_key=session_key,
-            chat_id=source.chat_id,
-            chat_type=source.chat_type,
-            display_name=stream_name,
-            origin_json=json.dumps(source.to_dict()),
-        )
-    db.append_message(
-        session_id,
-        role="user",
-        content=f"{_SESSION_SEED_PREFIX}\n{message}",
-        platform_message_id=message_id,
-        timestamp=time.time(),
-    )
     return session_id
 
 
@@ -251,12 +240,15 @@ async def zulip_send_topic_message(
         )
         response["session_seeded"] = True
     except Exception as exc:
-        # The external delivery has already succeeded. Surface the durable
-        # session problem without claiming the message failed (and inviting a
-        # retry that would post a duplicate to Zulip).
-        logger.warning("Zulip topic message sent but session seed failed: %s", exc)
+        # Storage exceptions can include private message text or profile paths.
+        logger.warning(
+            "Zulip topic message sent but session seed failed: %s", type(exc).__name__
+        )
         response["session_seeded"] = False
-        response["session_error"] = str(exc)
+        response["session_error"] = (
+            "Message delivered, but topic context may be missing. "
+            "Check the receiving profile's session storage. Do not resend."
+        )
     return json.dumps(response)
 
 
