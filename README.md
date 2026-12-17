@@ -45,10 +45,15 @@ python -m pip install 'zulip>=0.9.1,<0.10'
 
 ## Configuration
 
-Secrets go in the profile `.env`. Every `ZULIP_*` read goes through
-`get_scoped_secret`, so a multiplexed secondary profile does not pick up
-another profile's process env. With no scope installed, that helper reads
-the process env, which is how a single-profile `.env` still works.
+Secrets go in the profile `.env`. `get_scoped_secret` reads plugin settings
+from the selected profile or, without a scope, from the process environment.
+The plugin passes `cert_bundle` (the profile's CA bundle or the Requests
+default) and `insecure` (default `False`) explicitly to the Zulip SDK.
+
+This does not isolate SDK clients from the process environment. The SDK can
+still read `ZULIP_CONFIG`, `ZULIP_CERT` and `ZULIP_CERT_KEY`. Requests can
+override the session's CA bundle with `REQUESTS_CA_BUNDLE` or `CURL_CA_BUNDLE`.
+Avoid these process-wide overrides on shared gateways.
 
 ```bash
 ZULIP_SITE_URL=https://example.zulipchat.com
