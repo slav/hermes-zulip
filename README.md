@@ -77,7 +77,12 @@ mentions, quotations and code don't count as active addresses.
 For each candidate, Hermes requests server settings and asks Zulip to render
 that message. If verification fails, Hermes logs a warning and skips the message.
 Restore connectivity or authentication, then resend it. DMs and streams exempted
-by `ZULIP_FREE_RESPONSE_STREAMS` or `ZULIP_REQUIRE_MENTION=false` bypass this check.
+by `ZULIP_FREE_RESPONSE_STREAMS` or `ZULIP_REQUIRE_MENTION=false` bypass this gate.
+
+In streams, Hermes removes a verified personal mention or legacy bot address
+only when it comes first and exposes a `/` or `!` command. Even in exempt
+streams, Hermes checks such prefixes. If verification fails there, it delivers
+the original text.
 
 The longer behavior notes copied from the PR's user guide are in
 `docs/setup.md`. The install section there still describes the old in-tree

@@ -52,7 +52,7 @@ from gateway.platforms._shared import (
 
 from .attachments import download_zulip_upload, extract_upload_paths
 from .credentials import client_tls_kwargs, config_flag, config_number, config_text, httpx_verify
-from .mentions import render_mentions
+from .mentions import addressed_command, render_mentions
 
 logger = logging.getLogger(__name__)
 
@@ -587,30 +587,6 @@ def _resolve_stream_name(
     return str(stream_id)
 
 
-def _strip_bot_mention(
-    content: str,
-    mention_patterns: list[str],
-) -> str:
-    """Remove bot mention patterns from message content.
-
-    Strips each pattern from the content (case-insensitive), then
-    normalizes whitespace (collapses double spaces, strips edges).
-
-    Zulip renders ``@**Full Name**`` and ``@email@example.com`` as
-    clickable mentions.  We remove them so the agent doesn't see its
-    own name as part of the user's message.
-    """
-    cleaned = content
-    for pattern in mention_patterns:
-        # Case-insensitive removal.
-        cleaned = re.sub(
-            re.escape(pattern), "", cleaned, count=1, flags=re.IGNORECASE
-        )
-    # Collapse any double spaces left by mention removal and strip edges.
-    cleaned = re.sub(r"  +", " ", cleaned).strip()
-    return cleaned
-
-
 def _format_context_block(context_lines: list) -> str:
     """Format fetched context messages as a readable block prepended to the
     user's message.  The block is separated from the user's current message
@@ -753,7 +729,6 @@ class ZulipAdapter(BasePlatformAdapter):
 
         # Bot identity (resolved on connect)
         self._bot_user_id: int = -1
-        self._bot_full_name: str = ""
 
         # Dedup cache: event_id → timestamp
         self._seen_events: dict[str, float] = {}
@@ -887,7 +862,6 @@ class ZulipAdapter(BasePlatformAdapter):
 
         profile = result.get("profile") if isinstance(result.get("profile"), dict) else result
         self._bot_user_id = profile.get("user_id", -1)
-        self._bot_full_name = profile.get("full_name", "")
         logger.info(
             "Zulip: authenticated as %s (user_id=%d) on %s",
             self._bot_email,
@@ -2435,10 +2409,9 @@ class ZulipAdapter(BasePlatformAdapter):
         if self._context_depth <= 0:
             return []
 
-        send_client = self._build_send_client()
-        try:
-            result = await asyncio.to_thread(
-                send_client.get_messages,
+        def fetch_messages() -> dict:
+            # The SDK can fetch server settings during construction.
+            return self._build_send_client().get_messages(
                 {
                     "anchor": "newest",
                     "num_before": self._context_depth,
@@ -2448,10 +2421,16 @@ class ZulipAdapter(BasePlatformAdapter):
                         ["topic", topic],
                     ],
                     "apply_markdown": False,
-                },
+                }
             )
+
+        try:
+            result = await asyncio.to_thread(fetch_messages)
         except Exception as exc:
-            logger.warning("Zulip: context fetch failed — %s", exc)
+            logger.warning(
+                "Zulip: context fetch failed (%s); continuing without history.",
+                type(exc).__name__,
+            )
             return []
 
         if result.get("result") != "success":
@@ -2465,11 +2444,11 @@ class ZulipAdapter(BasePlatformAdapter):
         context_lines = []
         for msg in reversed(messages):
             sender = msg.get("sender_full_name") or msg.get("sender_email", "?")
-            content = (msg.get("content") or "").strip()
+            content = msg.get("content") or ""
             # Skip the bot's own messages and empty content.
             if msg.get("sender_email") == self._bot_email:
                 continue
-            if not content:
+            if not content.strip():
                 continue
             context_lines.append(f"{sender}: {content}")
 
@@ -2559,11 +2538,14 @@ class ZulipAdapter(BasePlatformAdapter):
                         or stream_id_str in self._free_response_streams):
                     require_mention = False
 
-            if require_mention:
+            command = addressed_command(content, self._bot_email)
+            if require_mention or command:
                 # A live event's empty flags veto even a conflicting history entry.
                 flags = raw_event.get("flags", message.get("flags"))
-                mentions = await render_mentions(self, content, msg_id, flags)
-                if mentions is None or not mentions.triggered:
+                mentions = await render_mentions(
+                    self, content, msg_id, flags, required=require_mention
+                )
+                if require_mention and (mentions is None or not mentions.triggered):
                     logger.debug(
                         "Zulip: skipping stream message without @mention "
                         "(stream=%s, topic=%s)",
@@ -2571,6 +2553,8 @@ class ZulipAdapter(BasePlatformAdapter):
                         topic,
                     )
                     return
+                if command and mentions and mentions.verifies_command_address(command):
+                    content = command.text
 
             # Fetch historical context from the same stream+topic via Zulip's
             # /messages API.  The bot gets full awareness of the conversation
@@ -2580,13 +2564,6 @@ class ZulipAdapter(BasePlatformAdapter):
                 if context:
                     content = _format_context_block(context) + content
 
-            # Strip the bot mention from content so the agent sees
-            # only the user's actual message (follows Slack/Discord pattern).
-            bot_mention_only = [
-                f"@**{self._bot_full_name}**",
-                f"@{self._bot_email}",
-            ]
-            content = _strip_bot_mention(content, bot_mention_only)
         elif msg_type_name == "private":
             display_recipient = message.get("display_recipient")
             recipients = _extract_dm_recipients(

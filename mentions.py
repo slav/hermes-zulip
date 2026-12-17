@@ -20,6 +20,12 @@ _VOID_TAGS = frozenset(
 _PROTECTED_TAGS = frozenset({"code", "pre", "blockquote", "script", "style"})
 _MENTION_CLASSES = {"user-mention", "user-group-mention", "topic-mention"}
 _WILDCARD_FLAGS = {"stream_wildcard_mentioned", "wildcard_mentioned"}
+_PERSONAL_ADDRESS = re.compile(r"@\*\*(?P<name>[^*|\r\n]*)(?:\|(?P<id>[0-9]+))?\*\*")
+# Match whole / and ! tokens so /tmp/build.log isn't mistaken for /tmp.
+# Don't copy the host's registry: it resolves dynamic names and reports unknown
+# commands. Accepting Unicode names and /plugin:skill here only checks syntax.
+_COMMAND_NAME = r"[^\W_][\w-]*"
+_COMMAND_TOKEN = re.compile(rf"(?:/{_COMMAND_NAME}:|[!/]){_COMMAND_NAME}(?=\s|$)")
 
 
 def legacy_email_pattern(email: str) -> re.Pattern:
@@ -27,6 +33,27 @@ def legacy_email_pattern(email: str) -> re.Pattern:
     return re.compile(
         r"(?<![\w@.+-])@" + re.escape(email) + r"(?![\w@+-]|\.[\w-])", re.IGNORECASE
     )
+
+
+@dataclass(frozen=True)
+class AddressedCommand:
+    address: re.Match[str]
+    text: str
+
+
+def addressed_command(content: str, bot_email: str) -> AddressedCommand | None:
+    """Find a possible command prefix. Only Zulip can confirm the address."""
+    leading = content.lstrip()
+    if not leading.startswith("@"):
+        return None
+    address = _PERSONAL_ADDRESS.match(leading)
+    if not address and bot_email:
+        address = legacy_email_pattern(bot_email).match(leading)
+    if address:
+        command = leading[address.end() :].lstrip()
+        if _COMMAND_TOKEN.match(command):
+            return AddressedCommand(address, command)
+    return None
 
 
 @dataclass
@@ -47,13 +74,39 @@ class RenderedMentions(HTMLParser):
         self.personal = False
         self.wildcard = False
         self._stack: list[_Element] = []
+        self._at_start = True
+        self._leading_span: _Element | None = None
+        self._leading_name = ""
+        self._leading_email = ""
+        self._awaiting_command = False
+        self._command_marker = ""
 
     @property
     def triggered(self) -> bool:
         return self.personal or self.wildcard or self.legacy
 
+    def verifies_command_address(self, command: AddressedCommand) -> bool:
+        """A later trigger cannot verify the leading address or undo a flag veto."""
+        # Stripping raw whitespace can expose an indented code example. Only
+        # the first prose character after the address can confirm the marker.
+        if self._command_marker != command.text[0]:
+            return False
+        address = command.address
+        if address.re is not _PERSONAL_ADDRESS:
+            return self.legacy and address.group().casefold() == self._leading_email
+        if not self.personal or not self._leading_name:
+            return False
+        name, user_id = address.group("name", "id")
+        if user_id is None:
+            return name.casefold() == self._leading_name.casefold()
+        # Zulip requires an exact name for ID-qualified mentions, or no name.
+        return user_id == self.bot_user_id and (not name or name == self._leading_name)
+
     def handle_starttag(self, tag, attrs):
         if tag in _VOID_TAGS:
+            if tag != "br":
+                self._at_start = False
+                self._awaiting_command = False
             return
         attrs = dict(attrs)
         classes = (attrs.get("class") or "").split()
@@ -66,15 +119,35 @@ class RenderedMentions(HTMLParser):
         if not blocked and tag == "span" and "user-mention" in classes:
             if self.bot_user_id and attrs.get("data-user-id") == self.bot_user_id:
                 self.personal = True
+                if self._at_start:
+                    self._leading_span = element
             elif attrs.get("data-user-id") == "*":
                 # Older servers omit the channel-wildcard-mention class.
                 element.wildcard_label = ""
         # Other users' and groups' labels are not prose, even if they look like email.
         if _MENTION_CLASSES.intersection(classes):
             element.blocked = True
+        # Even an empty protected element or another mention occupies the prefix.
+        if element.blocked:
+            self._at_start = False
+            self._awaiting_command = False
         self._stack.append(element)
 
     def handle_data(self, data):
+        suffix = data
+        if self._at_start and data.strip():
+            self._at_start = False
+            if self.email_pattern and (
+                address := self.email_pattern.match(data.lstrip())
+            ):
+                self._leading_email = address.group().casefold()
+                self._awaiting_command = True
+                suffix = address.string[address.end() :]
+        if self._awaiting_command and (text := suffix.lstrip()):
+            self._command_marker = text[0]
+            self._awaiting_command = False
+        if self._leading_span is not None:
+            self._leading_name += data
         if self._stack and self._stack[-1].wildcard_label is not None:
             self._stack[-1].wildcard_label += data
         # Joining nodes could invent an address across formatting boundaries.
@@ -89,6 +162,10 @@ class RenderedMentions(HTMLParser):
         if not self._stack or self._stack[-1].tag != tag:
             raise ValueError("unbalanced rendered HTML")
         element = self._stack.pop()
+        if element is self._leading_span:
+            self._leading_name = self._leading_name.removeprefix("@")
+            self._leading_span = None
+            self._awaiting_command = True
         if element.wildcard_label in {"@all", "@everyone"}:
             self.wildcard = True
 
@@ -161,6 +238,8 @@ async def render_mentions(
     content: str,
     message_id: str,
     flags: list[str] | None,
+    *,
+    required: bool = True,
 ) -> RenderedMentions | None:
     """Verify this event snapshot, never a stored message that may have been edited."""
     if "@" not in content:
@@ -184,11 +263,16 @@ async def render_mentions(
         )
     except Exception as exc:
         # SDK exceptions may contain credentials or the message itself.
+        outcome = (
+            "Skipping message. Check connectivity and authentication, then resend the message."
+            if required
+            else "Keeping the command address unchanged."
+        )
         logger.warning(
-            "Zulip: mention render failed (%s); skipping message_id=%s. "
-            "Check connectivity and authentication, then resend the message.",
+            "Zulip: mention render failed (%s) for message_id=%s. %s",
             type(exc).__name__,
             message_id,
+            outcome,
         )
         return None
 

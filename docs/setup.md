@@ -208,7 +208,9 @@ display:
       streaming: false
 ```
 
-- `group_sessions_per_user: true` keeps each participant's context isolated inside shared streams and group DMs
+- `group_sessions_per_user: true` gives each participant a separate session
+  in shared streams and group DMs. Fetched topic history can still include
+  other participants' messages.
 - `display.platforms.zulip.streaming: true` opts Zulip into edit-based live response streaming
 
 ### Tool Progress Display
@@ -253,7 +255,8 @@ You can designate a "home stream+topic" where the bot sends proactive messages (
 
 ### Using the Slash Command
 
-Type `/sethome` in any Zulip stream or DM where the bot is present. That stream+topic becomes the home channel.
+Send `/sethome` in a DM or in the stream topic you want as your home channel.
+In streams, follow the [mention and command rules](#mention-gating).
 
 ### Manual Configuration
 
@@ -395,7 +398,29 @@ Hermes skips obvious non-candidates. For each remaining candidate it makes two
 extra requests to your Zulip server: one for server settings and one to render
 that message. It doesn't retry these requests. If verification fails, Hermes logs
 a warning and skips the message. Restore connectivity or authentication, then
-resend the message. DMs and free-response streams don't need this verification.
+resend the message. DMs and free-response streams don't require a mention.
+
+In a stream, the adapter removes the address from `@**Hermes Bot** /help`
+only if Zulip verifies that leading address. The same rule applies to `!`
+commands and legacy bot addresses. The entire next word must match `/name`,
+`!name` or `/plugin:skill`. Each name starts with a letter or number and
+can also contain `_` or `-`. A path like `/tmp/build.log` or a lone `!`
+keeps the address intact. Hermes keeps mentions in code and topic history.
+In free-response streams, a possible command address still prompts verification.
+If verification fails, Hermes keeps the original text rather than skipping it.
+
+The adapter checks syntax rather than copying the gateway's command list.
+It passes `!name` through without rewriting it as `/name`. The gateway
+resolves slash commands, including dynamic names, and can report an unknown
+command even for a valid spelling such as `/plugin:skill`.
+
+After a verified address, `/tmp is full` can get an unknown command reply
+because `/tmp` looks like a command. Try `Is /tmp full?` instead.
+
+After address cleanup, the adapter prepends any fetched topic history
+**before** classifying the event as text or a command. This can hide
+`/help` because the message now starts with history instead of `/`.
+Leave `ZULIP_CONTEXT_DEPTH=0` (the default) to avoid this.
 
 ### Disabling Mention Requirement
 
@@ -415,17 +440,17 @@ ZULIP_FREE_RESPONSE_STREAMS=bot-commands,ai-assistant
 
 You can use stream names or stream IDs (comma-separated). This is useful for dedicated bot channels where you want a conversational experience without the @mention overhead.
 
-### Historical Context on @mention
+### Topic History
 
-By default, the bot only sees the message where it was @mentioned — it has no idea what was discussed beforehand. It's like walking into a room mid-conversation.
-
-Set `ZULIP_CONTEXT_DEPTH` in your `~/.hermes/.env` to instruct the bot to fetch recent messages from the same stream+topic when summoned:
+By default, the adapter doesn't fetch topic history automatically. To include
+up to 20 recent messages from the same stream and topic, set this in
+`~/.hermes/.env`:
 
 ```bash
 ZULIP_CONTEXT_DEPTH=20
 ```
 
-When someone types `@bot what do you think about the proposal above?`, the bot fetches the last 20 messages from Zulip's `/messages` REST API and injects them as context before the current message. The agent sees something like:
+The adapter puts the fetched messages before the current message. For example:
 
 ```
 Recent messages in this topic:
@@ -438,14 +463,15 @@ Charlie: We can use Alembic for that
 
 **Key properties:**
 
-- **Survives disconnects** — uses Zulip as the source of truth via REST API, not the event queue. If the bot was offline for an hour, it still sees what happened.
-- **On-demand** — Hermes fetches context only after the message passes the
-  mention check or bypasses it in a free-response stream.
-- **No local storage** — context is fetched fresh each time, never persisted between turns.
-- **Privacy-preserving** — the bot only reads the stream+topic when explicitly summoned. It never silently observes or stores messages.
-- **Bot's own messages skipped** — the bot filters itself out of the context so it doesn't see its own previous responses.
-
-Set it to `0` (the default) to disable context fetching:
+- **When Hermes fetches history** — The adapter checks any required mention
+  first. In free-response streams or with `ZULIP_REQUIRE_MENTION=false`, it
+  can fetch history even when nobody addresses the bot.
+- **Source** — The adapter fetches messages directly from Zulip, including
+  messages sent while the bot was offline.
+- **Retention** — The adapter keeps no separate history cache. The gateway
+  can store fetched messages in its persistent session transcript.
+- **What Hermes skips** — The adapter excludes its own messages and empty
+  messages from the fetched history.
 
 :::info
 DMs and group DMs always bypass mention gating — the bot responds to every message in private conversations.
