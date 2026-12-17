@@ -4,6 +4,7 @@ import asyncio
 import importlib.util
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -42,6 +43,8 @@ plugin = _load_plugin()
 
 @pytest.fixture
 def delivery(tmp_path, monkeypatch):
+    # Resolve the registered platform before switching to a home without the plugin.
+    Platform("zulip")
     # HERMES_HOME alone can still resolve named profiles under the real HOME.
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
@@ -111,6 +114,85 @@ def test_bound_gateway_namespace_survives_secondary_config_reload(
         assert row.session_key == f"agent:team:zulip:stream:42:status:{OWNER}"
 
 
+@pytest.fixture
+def multiplexed_gateway(delivery, tmp_path, monkeypatch, per_user, in_process):
+    secondary, posts, _ = delivery
+    secondary.group_sessions_per_user = not per_user
+    team = get_profile_dir("team")
+    team.mkdir(parents=True)
+    (team / "profile.yaml").touch()
+
+    (tmp_path / "config.yaml").write_text(
+        f"multiplex_profiles: true\ngroup_sessions_per_user: {per_user}\n"
+    )
+    primary = load_gateway_config(strict=True)
+    assert primary.multiplex_profiles and primary.group_sessions_per_user is per_user
+    gateway = SessionStore(primary.sessions_dir, primary)
+    if in_process:
+        # A named launcher can host a runner whose config differs from its own.
+        launcher = get_profile_dir("launcher")
+        launcher.mkdir()
+        (launcher / "config.yaml").write_text(
+            f"group_sessions_per_user: {not per_user}\n"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(launcher))
+        runner = SimpleNamespace(config=primary)
+        monkeypatch.setitem(
+            sys.modules,
+            "gateway.run",
+            SimpleNamespace(_gateway_runner_ref=lambda: runner),
+        )
+
+    mux = set_multiplex_context(True)
+    try:
+        with (
+            bind_profile_scope(team, hydrate_secrets=False),
+            open_persistence(profile_scope(home=team)) as store,
+        ):
+            yield gateway, store, posts
+    finally:
+        gateway.close_all_db_handles()
+        reset_multiplex_context(mux)
+
+
+@pytest.mark.parametrize("in_process", [False, True], ids=["files", "runner"])
+@pytest.mark.parametrize("per_user", [True, False], ids=["per-user", "shared"])
+@pytest.mark.parametrize("existing", [True, False], ids=["existing", "new"])
+def test_secondary_topic_uses_gateway_isolation(multiplexed_gateway, existing):
+    gateway, store, posts = multiplexed_gateway
+    target = SessionSource(
+        platform=Platform("zulip"),
+        chat_id="42:status",
+        chat_type="stream",
+        chat_name="dev",
+        chat_topic="status",
+        user_id=OWNER,
+        profile="team",
+    )
+    origin = replace(target, chat_id="42:other", chat_topic="other")
+    if existing:
+        original = gateway.get_or_create_session(target).session_id
+        store.messages.append(original, NewMessage(role="user", content="Original"))
+        store.messages.append(original, NewMessage(role="assistant", content="Noted"))
+        store.sessions.end(original, "agent_close")
+
+    result = asyncio.run(_send("Update", "team", gateway._generate_session_key(origin)))
+    assert posts == [("42:status", "Update")]
+    assert result["session_seeded"] is True, result
+    seeded = result["session_id"]
+    row = store.sessions.get(seeded)
+    assert row.session_key == gateway._generate_session_key(target)
+    assert row.ended_at is None
+    if existing:
+        assert seeded == original
+    reply = gateway.get_or_create_session(target)
+    assert reply.session_id == seeded
+    expected = ["Original", "Noted"] if existing else []
+    expected.append("[Hermes to Zulip]\nUpdate")
+    replay = gateway.load_transcript(reply.session_id)
+    assert [m["content"] for m in replay] == expected
+
+
 def test_peer_tuple_in_another_namespace_keeps_its_history(delivery):
     peer = dict(source="zulip", user_id=OWNER, chat_id="42:status", chat_type="stream")
     target_key = f"agent:main:zulip:stream:42:status:{OWNER}"
@@ -158,7 +240,7 @@ def test_next_reply_recovers_both_outbound_messages(delivery, tmp_path, profile)
     assert len(handles) == 2
     for handle in handles:
         with pytest.raises(RuntimeError, match="handle used after close"):
-            handle.require_open()
+            handle.ready()
     if profile:
         assert not (tmp_path / "state.db").exists()
 
@@ -219,6 +301,6 @@ def test_seed_failure_preserves_one_delivery_without_leaking_details(
         fail_append.assert_called_once()
         assert len(handles) == 1
         with pytest.raises(RuntimeError, match="handle used after close"):
-            handles[0].require_open()
+            handles[0].ready()
     assert "private-storage-detail" not in json.dumps(result) + caplog.text
     assert "do not resend" in result["session_error"].lower()

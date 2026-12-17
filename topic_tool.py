@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from dataclasses import replace
 from typing import Any, Optional
 
@@ -79,6 +80,32 @@ def _persistence_for_profile(profile: Optional[str]):
     return open_persistence(profile_scope(home=get_profile_dir(profile)))
 
 
+def _topic_sessions_per_user(config: Any, profile: Optional[str]) -> bool:
+    """Zulip topics are stream chat IDs, not gateway threads."""
+    from agent.secret_scope import is_multiplex_active
+    from gateway import config_loader
+    from gateway.config import _coerce_bool
+    from hermes_constants import get_routing_process_hermes_home
+
+    if not profile or not is_multiplex_active():
+        return config.group_sessions_per_user
+
+    # SessionStore follows the runner, not the secondary bot's config or even
+    # necessarily the launcher's. Importing gateway.run would reload .env.
+    runner_ref = getattr(sys.modules.get("gateway.run"), "_gateway_runner_ref", None)
+    runner = runner_ref() if runner_ref else None
+    if runner is not None:
+        return runner.config.group_sessions_per_user
+
+    # No in-process runner: read the launch settings without switching profiles
+    # or applying another profile's platform and environment overrides.
+    home = get_routing_process_hermes_home()
+    settings = config_loader.load_legacy_gateway_json(home)
+    layer = config_loader.read_yaml_layers(home)
+    config_loader.bridge_toplevel_keys(layer, layer.get("gateway"), settings)
+    return _coerce_bool(settings.get("group_sessions_per_user"), True)
+
+
 def _seed_topic_session(
     *,
     config: Any,
@@ -115,8 +142,7 @@ def _seed_topic_session(
         route_profile = profile
     session_key = build_session_key(
         source,
-        group_sessions_per_user=getattr(config, "group_sessions_per_user", True),
-        thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
+        group_sessions_per_user=_topic_sessions_per_user(config, profile),
         profile=route_profile,
     )
     peer = dict(
