@@ -83,16 +83,21 @@ commands containing three consecutive backticks. In that case, or if a chunk
 fails, the adapter keeps the gateway's Deny-only notice without retrying.
 The tests inspect Zulip SDK requests, not rendering in a live client.
 
-```bash
-HERMES_AGENT_REPO=~/.hermes/hermes-agent PYTHONPATH=$HERMES_AGENT_REPO python -m pytest -q
-```
+Run from the plugin root in a fresh, credential-free environment for each
+host. Point `HOME` and `HERMES_HOME` at empty temporary directories. Do not
+inherit live `ZULIP_*` variables (including `ZULIP_CONFIG`) or load a live
+`.env` or `~/.zuliprc`. Set `HERMES_AGENT_REPO` to the absolute path of the
+Hermes checkout and put it first on `PYTHONPATH`. Use a Python environment
+with the host dependencies, the Zulip SDK and pytest.
 
-The packaging test does not import Hermes. `tests/test_scoped_secret.py`
-needs the current checkout on `PYTHONPATH` and a Python that has Hermes's
-dependencies.
+- **Host already registers `zulip`:** Run `python -m pytest -q tests`.
+- **Unbundled host without `zulip` registration:** Plain pytest cannot
+  construct `Platform("zulip")`. In one Python process, parse this checkout's
+  `plugin.yaml` with `parse_manifest_file` as a user plugin. Load the manifest
+  with `PluginManager()._load_plugin(manifest)`. Confirm that
+  `platform_registry.is_registered("zulip")` is true, then call
+  `pytest.main(["-q", "tests"])` in that same process.
 
-```bash
-HERMES_AGENT_REPO=~/.hermes/hermes-agent \
-  ~/.hermes/hermes-agent/venv/bin/python tests/test_scoped_secret.py
-```
+The packaging test does not import Hermes. To run the scoped credential
+test alone with the same environment, use `python tests/test_scoped_secret.py`.
 

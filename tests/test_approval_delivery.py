@@ -72,7 +72,8 @@ def test_command_appears_once_before_permitted_choices(transport, command, pre_s
     assert [
         line for line in lines if line.startswith(("pwd", "# check"))
     ] == command.splitlines()
-    assert "Check inventory" in body[-1].content
+    reason = body[-1] if pre_send else body[0]
+    assert "Reason: Check inventory" in reason.content
     if pre_send:
         assert body[-1].reply_to == body[-2].id
     else:

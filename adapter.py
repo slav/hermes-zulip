@@ -358,19 +358,26 @@ def _approval_command_chunks(command: str) -> list[str]:
 def _approval_body_chunks(
     heading: str, command: Optional[str], reason: str, scope_note: str
 ) -> list[str]:
+    """Show reviewers why Hermes stopped the operation before they read a long script."""
     blocks = _approval_command_chunks(command) if command is not None else []
-    script = f"{blocks[0]}\n" if blocks else ""
-    prefix = f"{heading}\n\n{script}Reason: "
-    chunks = []
-    if len(blocks) > 1 or len(prefix) + len(scope_note) >= MAX_MESSAGE_LENGTH:
-        # Give a full-sized command its own message rather than splitting a fence.
-        chunks = [heading, *blocks]
-        prefix = "Reason: "
+    reason = reason[:MAX_MESSAGE_LENGTH]
+    # Keep the first bullet at the start of a line, not inline with the label.
+    separator = "\n\n" if re.match(r"[ \t]*[-*+•][ \t]", reason) else " "
+    prefix = f"{heading}\n\nReason:{separator}"
+    suffix = scope_note
     budget = MAX_MESSAGE_LENGTH - len(prefix) - len(scope_note)
+    if len(blocks) == 1:
+        # Keep at least one character for the reason, even if it's just the ellipsis.
+        script = f"\n\n{blocks[0]}"
+        if len(script) < budget:
+            suffix = script + scope_note
+            budget -= len(script)
+            blocks = []
+    # Even an unclipped explanation can open a fence around the command or scope.
+    reason = re.sub(r"(^|[\r\n])[ \t]*(?=```|~~~)", r"\g<0>\\", reason)
     if len(reason) > budget:
-        # A clipped reason must not leave an open fence around the scope note.
-        reason = " ".join(reason[: budget - 1].splitlines()) + "…"
-    return [*chunks, f"{prefix}{reason}{scope_note}"]
+        reason = reason[: budget - 1] + "…"
+    return [f"{prefix}{reason}{suffix}", *blocks]
 
 
 @dataclass
@@ -1340,10 +1347,11 @@ class ZulipAdapter(BasePlatformAdapter):
             the same commands as the text fallback. ``approval.gate`` resolves
             those replies.
 
-            After a full gateway pre-send, reply to its last chunk with the
-            reason. Otherwise include the command with the reason. Deny-only
-            prompts keep the gateway notice instead. Only send choices once
-            the preceding message succeeds.
+            When the adapter sends the command, show the reason first. If the
+            gateway already sent the full command, reply to its last chunk with
+            the reason without repeating the command. Deny-only prompts keep
+            the gateway notice instead. Only send choices once the preceding
+            message succeeds.
         """
         receipt = None
         if prompt.choices == ["deny"]:

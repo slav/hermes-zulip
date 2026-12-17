@@ -51,7 +51,7 @@ def test_literal_approval_does_not_change_ordinary_math(transport):
     assert asyncio.run(adapter.send("42", "$x$", metadata=metadata)).success
 
     body, card, prose = messages
-    assert f"\n`````\n{COMMAND}\n`````\n" in body["content"]
+    assert body["content"].endswith(f"\n`````\n{COMMAND}\n`````")
     assert "Reason: Inspect" in body["content"]
     assert "widget_content" in card
     assert prose["content"] == "$$x$$"
@@ -70,7 +70,7 @@ def test_long_reason_gives_way_to_literal_script_and_scope(transport, override):
     body, card = messages
     content = body["content"]
     assert len(content) <= plugin.MAX_MESSAGE_LENGTH
-    assert content.count(f"\n`````\n{COMMAND}\n`````\n") == 1
+    assert content.count(f"\n`````\n{COMMAND}\n`````") == 1
     assert content.splitlines().count("`````") == 2
     assert "Reason: Inspect" in content and "…" in content
     assert ("owner override applies to this one operation only" in content) == override
@@ -137,5 +137,5 @@ def test_adapter_preserves_script_when_heading_and_reason_do_not_fit(
     parts = _command_parts(body)
     assert (len(parts) > 1) == multiple
     assert "".join(parts) == command
-    assert "Reason: Inspect" in body[-1]["content"]
-    assert "owner override applies to this one operation only" in body[-1]["content"]
+    assert "Reason: Inspect" in body[0]["content"]
+    assert "owner override applies to this one operation only" in body[0]["content"]
