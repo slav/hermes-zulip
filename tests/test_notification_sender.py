@@ -35,7 +35,9 @@ async def _receive(adapter, message_id, email, sender_id, stream_id=8):
         "sender_full_name": "Notification Bot",
         "content": "@_**Hermes|11** has marked this topic as resolved.",
     }
-    adapter._on_zulip_event({"type": "message", "op": "add", "message": message})
+    adapter._on_zulip_event(
+        {"type": "message", "op": "add", "message": message, "flags": []}
+    )
     for future in list(adapter._event_futures):
         await asyncio.wrap_future(future)
 
