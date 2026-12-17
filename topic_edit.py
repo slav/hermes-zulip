@@ -14,10 +14,13 @@ _EMPTY_TOPICS = frozenset({"", "(no topic)"})
 _COUNT_PAGE = 5000
 
 SESSION_NOTE = (
-    "The Hermes session key is stream_id:topic, so this turn's session is "
-    "unchanged and the next message in the new topic is a different session. "
-    "A reply still sent to the old topic name recreates that topic as a "
-    "one-message topic."
+    "Hermes keeps session history under the original stream_id:topic. The new "
+    "name uses a different session. With topic_resolution enabled, text replies "
+    "to a specific stream message follow renames via one extra Zulip lookup "
+    "per chunk. If the adapter cannot verify the message and topic in that "
+    "stream, it stops sending. Earlier chunks stay delivered. Sends with the "
+    "setting off or without reply_to can recreate the old topic. During "
+    "ledger recovery, the gateway may retry without reply_to."
 )
 
 
