@@ -93,8 +93,14 @@ platforms:
       topic_resolution: true
 ```
 
-This version only routes replies. It does not rename topics or move session
-history. For stream text replies, the receiving account looks up the
+**Upgrade note:** If you enabled this setting for reply routing (#12),
+upgrading also enables conversational resolution. The setting never grants
+consent. Set it to `false` to disable both features. Restart the gateway
+after upgrading or changing the setting. Start a fresh session (or use
+`/new`) to refresh the platform prompt. Neither feature requires the
+`zulip-history` toolset or grants extra Zulip permissions.
+
+For stream text replies, the receiving account looks up the
 `reply_to` message once per chunk. If someone resolves `build`, the reply
 goes to `✔ build`. If the adapter cannot verify the message and its topic in
 the expected stream, it stops sending rather than posting to `build`.
@@ -104,9 +110,88 @@ DMs and sends without `reply_to` skip the lookup. A send to the old name can
 recreate the topic. For example, during ledger recovery the gateway may retry
 a failed reply without `reply_to` and recreate `build`.
 
-When conversational resolution ships in #18, this same setting will also
-enable it on upgrade. Each rename in that flow will require explicit consent.
-Set `topic_resolution` to `false` to disable both behaviors.
+### Resolving the current topic silently
+
+Hermes should offer to resolve a stream topic only after finishing and
+verifying the agreed work, approvals and delivery, including any deployment.
+For Git work, it should verify that reviewed changes reached the intended
+remote branch unless you agreed on a different final state. You should get
+results and files before the offer. Give explicit approval in conversation.
+Use the explicit tools for other topics and for reopening, not to bypass
+this flow for the current topic.
+
+**Silence is not consent.** If you ask for no reply, Hermes should answer
+visibly instead: “I’m replying because staying silent would mark this topic
+as resolved. I’ve left it open.” The prompt reserves the exact final
+`NO_REPLY` for approval. The adapter does not parse your words or verify
+consent independently. If the model returns that marker by mistake on an
+eligible turn, the topic can be resolved even with `allow_silence` off.
+When `topic_resolution` is off, the normal silence policy applies.
+
+**Check custom prompts.** `platform_hints.zulip.replace` replaces the
+consent and silence instructions too, but does **not** disable the hooks.
+Use `platform_hints.zulip.append` instead, or preserve those instructions
+in your replacement.
+
+A tool call can run mid-task. Waiting for the verified main turn’s final
+answer lets the model act on conversational consent at the end of the
+turn. An interim reply can arrive before the output hook runs. On an
+eligible turn, the adapter withholds sends and edits consisting only of
+`NO_REPLY` in that topic. Ordinary text still streams. Only an exact match
+at the final output hook, after Hermes normalizes the response, can trigger
+the rename.
+
+Only a native stream message admitted by the usual reply rules can qualify.
+Free-response streams do not require a mention. DMs, known bots (including
+senders listed in `bot_users`), internal events, delegated output and direct
+sends cannot trigger a rename.
+
+The running gateway must own the active main turn, its session and its
+current run generation. A standalone adapter cannot resolve conversationally.
+A queued approval needs its own verified main turn. Missing or conflicting
+message, turn or profile identity prevents resolution. A busy redirect can
+change which message the turn answers without changing the original ID.
+Hermes rechecks the live inbound, reply and delivery IDs after lookups.
+If they point elsewhere, it skips the rename and the failure DM, even if
+the same person sent both messages.
+
+Only for a resolution attempt, the receiving bot reloads the message and
+looks up its `sender_id` with `get_user_by_id`. The fresh Zulip user record
+must match that ID and say `is_bot: false`.
+A missing or invalid record fails the attempt. Known bots get no failure
+DM. Hermes checks the message’s current topic and refuses home, empty or
+already resolved topics and names that would merge two topics. It then
+reads the approval message again to verify the same sender, stream and
+exact topic. This check and the edit are separate: if the message moves
+between them, Zulip may rename a different topic or reject the edit.
+
+On success, the bot adds one `✔` prefix and a space without sending rename
+notices. The output hook can change text but cannot override the gateway’s
+silence policy. It replaces `NO_REPLY` with `Topic Resolved` to avoid a
+silence warning and keep the result in the transcript. The adapter normally
+acknowledges delivery without posting the confirmation, reasoning or footer.
+This avoids a retry and an unread reply. The Hermes session stays keyed to
+the original topic. The new name uses a different session.
+
+- If resolution fails or the outcome is unknown, Hermes returns a visible
+  status and tries to DM the sender. It does not retry the rename. Check the
+  topic in Zulip before asking again. Reopen it if resolved by mistake.
+- The adapter reserves part of `plugins.hook_callback_timeout` for reporting
+  and returning the result. If a lookup runs out of time or `/stop` or `/new`
+  interrupts it, Hermes does not start the edit. An edit already in flight
+  can still succeed. A DM can arrive late or fail. If all four resolution
+  workers for the adapter are busy, resolution fails without waiting for one.
+- Hermes can discard an interrupted or timed-out hook’s result. You may see
+  a silence warning or no status at all. Check Zulip before asking again.
+- A message sent during resolution can have its answer withheld, even a
+  concurrent failure report. The answer stays in the transcript and Hermes
+  still attempts the failure DM. Resend after resolution if needed.
+- A follow-up starting before delivery can let the confirmation appear in
+  the topic. Suppression does not lock the topic or migrate history.
+- Reloading the plugin before a request keeps the connected adapter usable.
+  Reloading during a request can interrupt resolution and show a silence
+  marker warning. An edit already sent cannot be recalled. Check the topic
+  before asking again.
 
 ### Agent-created topics
 
