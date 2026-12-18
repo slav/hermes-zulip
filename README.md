@@ -64,9 +64,30 @@ ZULIP_HOME_CHANNEL=hermes:general
 ```
 
 `ZULIP_HOME_CHANNEL` is `stream` or `stream:topic`, used for cron delivery.
-Stream messages require an `@mention` unless the stream is listed in
-`ZULIP_FREE_RESPONSE_STREAMS`. Math delimiters are rewritten to Zulip KaTeX
-before send unless `ZULIP_CONVERT_MATH=false`.
+Math delimiters are rewritten to Zulip KaTeX before send unless
+`ZULIP_CONVERT_MATH=false`.
+
+### When does Hermes respond in a stream?
+
+By default, use an active personal mention (`@**Hermes Bot**` or
+`@**Hermes Bot|42**` for bot ID 42), lowercase `@all` or `@everyone`, or the
+legacy address `@hermes-bot@example.zulipchat.com` as a whole address in prose.
+Hermes keeps its existing broadcast policy: only `@all` and `@everyone` wake
+it, so it won't start responding to `@channel`, `@stream` or `@topic`. Zulip's
+native wildcards are lowercase, so `@ALL` doesn't count.
+
+A group notification doesn't prove you addressed the bot personally. Silent
+mentions, quotations and code don't count as active addresses.
+
+For each candidate, Hermes requests server settings and asks Zulip to render
+that message. If verification fails, Hermes logs a warning and skips the message.
+Restore connectivity or authentication, then resend it. DMs and streams exempted
+by `ZULIP_FREE_RESPONSE_STREAMS` or `ZULIP_REQUIRE_MENTION=false` bypass this gate.
+
+In streams, Hermes removes a verified personal mention or legacy bot address
+only when it comes first and exposes a `/` or `!` command. Even in exempt
+streams, Hermes checks such prefixes. If verification fails there, it delivers
+the original text.
 
 The longer behavior notes copied from the PR's user guide are in
 `docs/setup.md`. The install section there still describes the old in-tree

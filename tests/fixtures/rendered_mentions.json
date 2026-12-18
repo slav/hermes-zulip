@@ -1,0 +1,269 @@
+{
+  "provenance": "Identity-normalized derivatives of actual Zulip messages/render responses captured 2026-11-20; no messages sent. Names/emails/IDs replaced, including coalesced highlighted name tokens in code; expected_trigger adds Hermes legacy-email/all/everyone policy.",
+  "cases": [
+    {
+      "case": "name",
+      "content": "@**Hermes Bot** ping",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "named_id",
+      "content": "@**Hermes Bot|42** ping",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "id_only",
+      "content": "@**|42** ping",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "mismatched_name_id",
+      "content": "@**Different Name|42** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p>@<strong>Different Name|42</strong> ping</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "silent_name",
+      "content": "@_**Hermes Bot** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention silent\" data-user-id=\"42\">Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "silent_id",
+      "content": "@_**Hermes Bot|42** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention silent\" data-user-id=\"42\">Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "inline_only",
+      "content": "`@**Hermes Bot|42**` code",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><code>@**Hermes Bot|42**</code> code</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "inline_before_active",
+      "content": "```inline code``` @**Hermes Bot|42** ping",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><code>inline code</code> <span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "indented_fence_before_active",
+      "content": "1. Run:\n   ```bash\n   jq --version\n   ```\n2. @**Hermes Bot|42** ping",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<ol>\n<li>\n<p>Run:<br>\n<code>bash\n   jq --version\n   </code></p>\n</li>\n<li>\n<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>\n</li>\n</ol>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "fenced_code",
+      "content": "```python\n@**Hermes Bot|42** code\n```",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<div class=\"codehilite\" data-code-language=\"Python\"><pre><span></span><code><span class=\"o\">@**</span><span class=\"n\">Hermes Bot</span><span class=\"o\">|</span><span class=\"mi\">42</span><span class=\"o\">**</span> <span class=\"n\">code</span>\n</code></pre></div>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "indented_code",
+      "content": "@*operators*\n\n\t@**Hermes Bot|42** code",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p>@<em>operators</em></p>\n<div class=\"codehilite\"><pre><span></span><code>@**Hermes Bot|42** code\n</code></pre></div>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "heading_code",
+      "content": "# heading\n    @**Hermes Bot|42** code\n\n@*operators*",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<h1>heading</h1>\n<div class=\"codehilite\"><pre><span></span><code>@**Hermes Bot|42** code\n</code></pre></div>\n\n<p>@<em>operators</em></p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "hr_code",
+      "content": "---\n    @**Hermes Bot|42** code\n\n@*operators*",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<hr>\n<div class=\"codehilite\"><pre><span></span><code>@**Hermes Bot|42** code\n</code></pre></div>\n\n<p>@<em>operators</em></p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "quote",
+      "content": "> @**Hermes Bot|42** quoted",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<blockquote>\n<p><span class=\"user-mention silent\" data-user-id=\"42\">Hermes Bot</span> quoted</p>\n</blockquote>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "heading_boundary",
+      "content": "# `heading\n@**Hermes Bot|42** ping`",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<h1>`heading</h1>\n<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping`</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "list_boundary",
+      "content": "* `example\n* @**Hermes Bot|42** ping`",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<ul>\n<li>`example</li>\n<li><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping`</li>\n</ul>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "spoiler",
+      "content": "```spoiler request\n@**Hermes Bot|42** ping\n```",
+      "expected_personal": true,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<div class=\"spoiler-block\"><div class=\"spoiler-header\">\n<p>request</p>\n</div><div class=\"spoiler-content\" aria-hidden=\"true\">\n<p><span class=\"user-mention\" data-user-id=\"42\">@Hermes Bot</span> ping</p>\n</div></div>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "spoiler_nested_code",
+      "content": "````spoiler request\n```python\n@**Hermes Bot|42** code\n```\n````",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<div class=\"spoiler-block\"><div class=\"spoiler-header\">\n<p>request</p>\n</div><div class=\"spoiler-content\" aria-hidden=\"true\">\n<div class=\"codehilite\" data-code-language=\"Python\"><pre><span></span><code><span class=\"o\">@**</span><span class=\"n\">Hermes Bot</span><span class=\"o\">|</span><span class=\"mi\">42</span><span class=\"o\">**</span> <span class=\"n\">code</span>\n</code></pre></div>\n</div></div>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "all",
+      "content": "@**all** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention channel-wildcard-mention\" data-user-id=\"*\">@all</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "everyone",
+      "content": "@**everyone** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention channel-wildcard-mention\" data-user-id=\"*\">@everyone</span> ping</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "channel",
+      "content": "@**channel** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"user-mention channel-wildcard-mention\" data-user-id=\"*\">@channel</span> ping</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "topic",
+      "content": "@**topic** ping",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><span class=\"topic-mention\">@topic</span> ping</p>"
+      },
+      "expected_trigger": false
+    },
+    {
+      "case": "legacy_email_period",
+      "content": "Thanks @bot@example.test.",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p>Thanks @bot@example.test.</p>"
+      },
+      "expected_trigger": true
+    },
+    {
+      "case": "legacy_email_in_code",
+      "content": "`@bot@example.test`",
+      "expected_personal": false,
+      "response": {
+        "result": "success",
+        "msg": "",
+        "rendered": "<p><code>@bot@example.test</code></p>"
+      },
+      "expected_trigger": false
+    }
+  ]
+}
