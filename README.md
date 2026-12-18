@@ -72,18 +72,37 @@ The longer behavior notes copied from the PR's user guide are in
 `docs/setup.md`. The install section there still describes the old in-tree
 extra. Ignore that part.
 
+### Approval prompts
+
+Approval commands stay literal regardless of `ZULIP_CONVERT_MATH`. The adapter
+may shorten the reason with `…` to keep the command and any owner-override
+notice intact.
+
 ## Tests
 
-```bash
-HERMES_AGENT_REPO=~/.hermes/hermes-agent PYTHONPATH=$HERMES_AGENT_REPO python -m pytest -q
-```
+**Approval compatibility.** Offline tests on unmodified Hermes `v0.23.6` and
+`08f51a25` registered this checkout with `PluginManager` before running pytest.
+Neither host re-exports `code_fence` from `gateway.platforms.base`. Both send
+full commands ahead of truncated previews, except that they refuse to pre-send
+commands containing three consecutive backticks. In that case, or if a chunk
+fails, the adapter keeps the gateway's Deny-only notice without retrying.
+The tests inspect Zulip SDK requests, not rendering in a live client.
 
-The packaging test does not import Hermes. `tests/test_scoped_secret.py`
-needs the current checkout on `PYTHONPATH` and a Python that has Hermes's
-dependencies.
+Run from the plugin root in a fresh, credential-free environment for each
+host. Point `HOME` and `HERMES_HOME` at empty temporary directories. Do not
+inherit live `ZULIP_*` variables (including `ZULIP_CONFIG`) or load a live
+`.env` or `~/.zuliprc`. Set `HERMES_AGENT_REPO` to the absolute path of the
+Hermes checkout and put it first on `PYTHONPATH`. Use a Python environment
+with the host dependencies, the Zulip SDK and pytest.
 
-```bash
-HERMES_AGENT_REPO=~/.hermes/hermes-agent \
-  ~/.hermes/hermes-agent/venv/bin/python tests/test_scoped_secret.py
-```
+- **Host already registers `zulip`:** Run `python -m pytest -q tests`.
+- **Unbundled host without `zulip` registration:** Plain pytest cannot
+  construct `Platform("zulip")`. In one Python process, parse this checkout's
+  `plugin.yaml` with `parse_manifest_file` as a user plugin. Load the manifest
+  with `PluginManager()._load_plugin(manifest)`. Confirm that
+  `platform_registry.is_registered("zulip")` is true, then call
+  `pytest.main(["-q", "tests"])` in that same process.
+
+The packaging test does not import Hermes. To run the scoped credential
+test alone with the same environment, use `python tests/test_scoped_secret.py`.
 

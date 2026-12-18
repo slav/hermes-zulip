@@ -34,6 +34,7 @@ import random
 import re
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -45,6 +46,7 @@ from gateway.platforms.base import (
     MessageType,
     SendResult,
 )
+from gateway.platforms.base_exec_approval import code_fence, fit_fenced
 from gateway.platforms._shared import (
     apply_yaml_bridge,
     seed_extra_from_env,
@@ -320,6 +322,68 @@ def _build_zform_widget_content(heading: str, choices: list[dict[str, Any]]) -> 
         },
         ensure_ascii=False,
     )
+
+
+def _approval_command_block(command: str) -> str:
+    fence = code_fence(command)
+    return f"{fence}\n{command}\n{fence}"
+
+
+def _approval_command_chunks(command: str) -> list[str]:
+    """Split without the prose chunker's whitespace stripping or fixed-width fences."""
+    block = _approval_command_block(command)
+    if len(block) <= MAX_MESSAGE_LENGTH:
+        return [block]
+
+    # Reserve the two fence newlines and a counter outside the block. The
+    # number of parts cannot exceed the number of characters in the command.
+    counter = f"\n({len(command)}/{len(command)})"
+    budget = MAX_MESSAGE_LENGTH - len(counter) - 2
+    blocks = []
+    start = 0
+    while start < len(command):
+        window = command[start : start + budget]
+        part, fence = fit_fenced(
+            window, lambda fence: window[: max(0, budget - 2 * len(fence))]
+        )
+        if start + len(part) < len(command):
+            newline = part.rfind("\n", len(part) // 2)
+            if newline >= 0:
+                part = part[: newline + 1]
+        blocks.append(f"{fence}\n{part}\n{fence}")
+        start += len(part)
+    return [f"{block}\n({i}/{len(blocks)})" for i, block in enumerate(blocks, 1)]
+
+
+def _approval_body_chunks(
+    heading: str, command: Optional[str], reason: str, scope_note: str
+) -> list[str]:
+    """Show reviewers why Hermes stopped the operation before they read a long script."""
+    blocks = _approval_command_chunks(command) if command is not None else []
+    reason = reason[:MAX_MESSAGE_LENGTH]
+    # Keep the first bullet at the start of a line, not inline with the label.
+    separator = "\n\n" if re.match(r"[ \t]*[-*+•][ \t]", reason) else " "
+    prefix = f"{heading}\n\nReason:{separator}"
+    suffix = scope_note
+    budget = MAX_MESSAGE_LENGTH - len(prefix) - len(scope_note)
+    if len(blocks) == 1:
+        # Keep at least one character for the reason, even if it's just the ellipsis.
+        script = f"\n\n{blocks[0]}"
+        if len(script) < budget:
+            suffix = script + scope_note
+            budget -= len(script)
+            blocks = []
+    # Even an unclipped explanation can open a fence around the command or scope.
+    reason = re.sub(r"(^|[\r\n])[ \t]*(?=```|~~~)", r"\g<0>\\", reason)
+    if len(reason) > budget:
+        reason = reason[: budget - 1] + "…"
+    return [f"{prefix}{reason}{suffix}", *blocks]
+
+
+@dataclass
+class _ApprovalDelivery:
+    command: str
+    result: Optional[SendResult] = None
 
 
 def _format_approval_zform_heading(command: str, description: str = "") -> str:
@@ -678,7 +742,7 @@ class ZulipAdapter(BasePlatformAdapter):
     """Gateway adapter for Zulip (cloud or self-hosted)."""
 
     SUPPORTS_MESSAGE_EDITING = True
-    splits_long_messages = True  # send() chunks via truncate_message(MAX_MESSAGE_LENGTH)
+    splits_long_messages = True  # Approval scripts need lossless chunks, unlike prose.
 
     def __init__(self, config: PlatformConfig):
         super().__init__(config, Platform("zulip"))
@@ -965,11 +1029,27 @@ class ZulipAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
+        delivery = (metadata or {}).get("_zulip_approval_delivery")
+        if isinstance(delivery, _ApprovalDelivery) and content == _approval_command_block(
+            delivery.command
+        ):
+            chunks = _approval_command_chunks(delivery.command)
+            result = await self._send_chunks(chat_id, chunks, reply_to, metadata)
+            if result.success:
+                delivery.result = result
+            return result
+
+        chunks = self.truncate_message(self.format_message(content), MAX_MESSAGE_LENGTH)
+        return await self._send_chunks(chat_id, chunks, reply_to, metadata)
+
+    async def _send_chunks(
+        self,
+        chat_id: str,
+        chunks: list[str],
+        reply_to: Optional[str],
+        metadata: Optional[dict[str, Any]],
+    ) -> SendResult:
         outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
-
-        formatted = self.format_message(content)
-        chunks = self.truncate_message(formatted, MAX_MESSAGE_LENGTH)
-
         last_id = None
         for chunk in chunks:
             result = await asyncio.to_thread(
@@ -1234,6 +1314,24 @@ class ZulipAdapter(BasePlatformAdapter):
             widget_content=widget_content,
         )
 
+    async def send_exec_approval(
+        self,
+        chat_id: str,
+        command: str,
+        session_key: str,
+        description: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> SendResult:
+        # Hermes shallow-copies metadata for the pre-send. Share a receipt with
+        # that send, never with another approval using the same caller metadata.
+        delivery = _ApprovalDelivery(str(command or ""))
+        metadata = {**(metadata or {}), "_zulip_approval_delivery": delivery}
+        return await super().send_exec_approval(
+            chat_id, command, session_key, description, metadata, *args, **kwargs
+        )
+
     async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
         """Render a dangerous-command approval prompt as Zulip zform buttons.
 
@@ -1245,36 +1343,45 @@ class ZulipAdapter(BasePlatformAdapter):
 
         How it works:
             Zulip zform buttons do not deliver hidden callback payloads.  They
-            send visible replies, so the zform choices are exactly the text
-            commands the existing approval handler already accepts
-            (``/approve``, optional ``/approve session`` / ``/approve always``,
-            and ``/deny``).  The resolver remains session-scoped in
-            ``tools.approval`` just like the plain-text fallback.
+            send visible replies. Map only the actions Hermes supplies to
+            the same commands as the text fallback. ``approval.gate`` resolves
+            those replies.
 
-            The full command is sent as its own message first so long scripts
-            stay readable.  The zform choices are then attached to a short
-            follow-up that replies to that command message.
+            When the adapter sends the command, show the reason first. If the
+            gateway already sent the full command, reply to its last chunk with
+            the reason without repeating the command. Deny-only prompts keep
+            the gateway notice instead. Only send choices once the preceding
+            message succeeds.
         """
-        if prompt.smart_denied:
-            heading_line = "⚠️ **Smart DENY — owner override for one operation:**"
-            scope_note = (
-                "\n\n**Smart DENY:** owner override applies to this one operation only."
-            )
+        receipt = None
+        if prompt.choices == ["deny"]:
+            # Hermes could not show the full command. Keep its notice, not a retry.
+            chunks = self.truncate_message(prompt.text, MAX_MESSAGE_LENGTH)
+            heading = "Only Deny is available"
         else:
-            heading_line = "⚠️ **Command Approval Required**"
-            scope_note = ""
+            heading = _format_approval_zform_heading(prompt.command, prompt.description)
+            if prompt.smart_denied:
+                heading_line = "⚠️ **Smart DENY — owner override for one operation:**"
+                scope_note = (
+                    "\n\n**Smart DENY:** owner override applies to this one operation only."
+                )
+            else:
+                heading_line = "⚠️ **Command Approval Required**"
+                scope_note = ""
+            delivery = (prompt.metadata or {}).get("_zulip_approval_delivery")
+            if isinstance(delivery, _ApprovalDelivery):
+                receipt = delivery.result
+            chunks = _approval_body_chunks(
+                heading_line,
+                None if receipt is not None else prompt.command,
+                prompt.description,
+                scope_note,
+            )
 
-        # Full command in its own message so long scripts stay readable and are
-        # not trimmed to keep a widget attached.  Chunked sends leave reply_to
-        # pointing at the last chunk.
-        command_body = (
-            f"{heading_line}\n\n"
-            f"```\n{prompt.command}\n```\n"
-            f"Reason: {prompt.description}{scope_note}"
-        )
-        command_result = await self.send(
+        command_result = await self._send_chunks(
             chat_id=prompt.chat_id,
-            content=command_body,
+            chunks=chunks,
+            reply_to=receipt.message_id if receipt is not None else None,
             metadata=prompt.metadata,
         )
         if not command_result.success:
@@ -1293,15 +1400,14 @@ class ZulipAdapter(BasePlatformAdapter):
                 }
             )
 
-        if len(text_choices) == 2:
-            choice_help = f"{text_choices[0]} or {text_choices[1]}"
+        if len(text_choices) <= 2:
+            choice_help = " or ".join(text_choices)
         else:
             choice_help = ", ".join(text_choices[:-1]) + f", or {text_choices[-1]}"
         prompt_body = (
             "Use the buttons below, or reply with "
             f"{choice_help}."
         )
-        heading = _format_approval_zform_heading(prompt.command, prompt.description)
         return await self._send_zform_choices(
             chat_id=prompt.chat_id,
             content=prompt_body,
@@ -1879,7 +1985,13 @@ class ZulipAdapter(BasePlatformAdapter):
         if not self._client:
             return SendResult(success=False, error="Not connected")
 
-        send_client = self._build_send_client()
+        # The SDK fetches server settings during construction. A failed chunk
+        # must reach the gateway as a SendResult so it can offer Deny only.
+        try:
+            send_client = self._build_send_client()
+        except Exception as exc:
+            logger.error("Zulip: send client setup failed (%s)", type(exc).__name__)
+            return SendResult(success=False, error="Could not initialize Zulip send client")
 
         parsed = _parse_stream_chat_id(chat_id)
         if parsed:
@@ -1894,7 +2006,11 @@ class ZulipAdapter(BasePlatformAdapter):
             named_stream = _parse_stream_name_topic(chat_id)
             if named_stream:
                 stream_name, topic = named_stream
-                result = send_client.get_stream_id(stream_name)
+                try:
+                    result = send_client.get_stream_id(stream_name)
+                except Exception as exc:
+                    logger.error("Zulip: stream lookup failed (%s)", type(exc).__name__)
+                    return SendResult(success=False, error="Could not resolve Zulip stream")
                 if result.get("result") != "success":
                     return SendResult(
                         success=False,
