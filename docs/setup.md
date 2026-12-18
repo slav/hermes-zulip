@@ -80,6 +80,34 @@ Shared sessions can be useful for a collaborative stream, but they also mean:
 - one person's long tool-heavy task can bloat everyone else's context
 - one person's in-flight run can interrupt another person's follow-up in the same stream
 
+### Replies after topic renames
+
+To follow renames, set `platforms.zulip.extra.topic_resolution` in the
+receiving profile's `config.yaml`. The default is `false`. If you enabled
+this setting in the bundled integration, keep the same key and value.
+
+```yaml
+platforms:
+  zulip:
+    extra:
+      topic_resolution: true
+```
+
+This version only routes replies. It does not rename topics or move session
+history. For stream text replies, the receiving account looks up the
+`reply_to` message once per chunk. If someone resolves `build`, the reply
+goes to `✔ build`. If the adapter cannot verify the message and its topic in
+the expected stream, it stops sending rather than posting to `build`.
+Earlier chunks stay delivered.
+
+DMs and sends without `reply_to` skip the lookup. A send to the old name can
+recreate the topic. For example, during ledger recovery the gateway may retry
+a failed reply without `reply_to` and recreate `build`.
+
+When conversational resolution ships in #18, this same setting will also
+enable it on upgrade. Each rename in that flow will require explicit consent.
+Set `topic_resolution` to `false` to disable both behaviors.
+
 ### Agent-created topics
 
 Enable the `zulip-history` toolset to let Hermes use

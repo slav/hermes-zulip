@@ -531,6 +531,29 @@ def _parse_stream_name_topic(chat_id: str) -> Optional[tuple[str, str]]:
     return stream_name, topic
 
 
+def _current_reply_topic(client: Any, reply_to: str, stream_id: str) -> Optional[str]:
+    """Verify the anchor before trusting its topic. Never follow a move across streams."""
+    try:
+        message_id = int(reply_to)
+        lookup = client.get_raw_message(message_id)
+    except Exception as exc:
+        logger.warning("Zulip: reply topic lookup failed (%s)", type(exc).__name__)
+        return None
+
+    if not isinstance(lookup, dict) or lookup.get("result") != "success":
+        return None
+    message = lookup.get("message")
+    if (
+        not isinstance(message, dict)
+        or message.get("id") != message_id
+        or message.get("type") != "stream"
+        or str(message.get("stream_id")) != stream_id
+        or not isinstance(message.get("subject"), str)
+    ):
+        return None
+    return message["subject"]
+
+
 def _build_dm_chat_id(sender_email: str) -> str:
     """Encode a DM origin as a stable chat ID.
 
@@ -2027,6 +2050,17 @@ class ZulipAdapter(BasePlatformAdapter):
 
         if widget_content is not None:
             request["widget_content"] = widget_content
+        elif (
+            reply_to
+            and request["type"] == "stream"
+            and config_flag(self.config.extra, "topic_resolution", env="", default=False)
+        ):
+            current_topic = _current_reply_topic(send_client, reply_to, str(request["to"]))
+            if current_topic is None:
+                return SendResult(
+                    success=False, error="Could not verify the reply topic in this stream"
+                )
+            request["topic"] = current_topic
 
         try:
             result = send_client.send_message(request)
@@ -2480,10 +2514,13 @@ class ZulipAdapter(BasePlatformAdapter):
         # catch-up is disabled), so the next (re-)register resumes from here.
         self._advance_catchup_watermark(message)
 
-        # Filter self-messages.
+        # Ignore self-messages and native Zulip notices before they start agent turns.
         sender_email = message.get("sender_email", "")
         sender_id = message.get("sender_id", -1)
-        if sender_email == self._bot_email or sender_id == self._bot_user_id:
+        if (
+            sender_email in (self._bot_email, "notification-bot@zulip.com")
+            or sender_id == self._bot_user_id
+        ):
             return
 
         # Schedule async processing on the main event loop.

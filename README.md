@@ -19,6 +19,19 @@ Tools that register with the agent when the plugin is enabled:
 The adapter was copied from [hermes-agent#3335](https://github.com/NousResearch/hermes-agent/pull/3335)
 at `7ffc73576d`. See `NOTICE`. It is not an official Nous plugin.
 
+## Replies after topic renames
+
+Set `platforms.zulip.extra.topic_resolution` to `true` in `config.yaml` to
+follow renames, including the `✔` prefix. Text replies to a specific stream
+message cost one extra Zulip lookup per chunk. If the adapter cannot verify
+the message and its current topic in that stream, it stops sending without
+falling back to the old name. Earlier chunks stay delivered.
+
+With this setting off (the default) or without a `reply_to` message ID,
+a send can recreate the old topic. During ledger recovery, the gateway may
+retry without `reply_to`. Session history stays with the original name.
+See [setup](docs/setup.md#replies-after-topic-renames) for upgrade notes.
+
 ## Install for development
 
 The plugin directory is this repo. Point the profile that should run it at
