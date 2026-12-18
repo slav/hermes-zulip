@@ -18,7 +18,9 @@ provides_tools:
   - zulip_rename_topic
   - zulip_move_message
   - zulip_resolve_topic
-provides_hooks: []
+provides_hooks:
+  - pre_llm_call
+  - transform_llm_output
 requires_env:
   - name: ZULIP_SITE_URL
     description: "Zulip organization URL (for example https://example.zulipchat.com)"

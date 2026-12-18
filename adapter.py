@@ -44,6 +44,7 @@ from gateway.platforms.base import (
     ExecApprovalPrompt,
     MessageEvent,
     MessageType,
+    ProcessingOutcome,
     SendResult,
 )
 from gateway.platforms.base_exec_approval import code_fence, fit_fenced
@@ -809,6 +810,9 @@ class ZulipAdapter(BasePlatformAdapter):
         # disconnect/reconnect (the SDK loop does not observe ``_closing``).
         self._event_thread: Optional[threading.Thread] = None
         self._event_generation: int = 0
+        self._resolution_turns: dict[int, Any] = {}
+        # SDK requests can outlive their hooks, even across plugin reloads.
+        self._resolution_slots = threading.BoundedSemaphore(4)
         self._model_picker_state: dict[str, dict[str, Any]] = {}
         self._closing = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -852,7 +856,7 @@ class ZulipAdapter(BasePlatformAdapter):
         # Send operations use _build_send_client() instead (thread safety).
         self._client: Any = None
 
-    def _build_send_client(self) -> Any:
+    def _build_send_client(self, *, retry_on_errors: bool = True) -> Any:
         """Create a fresh Zulip client for a send operation.
 
         The event-queue thread holds ``self._client`` for long-polling.
@@ -866,6 +870,9 @@ class ZulipAdapter(BasePlatformAdapter):
             "api_key": self._api_key,
         }
         kwargs.update(client_tls_kwargs(self._cert_bundle, self._allow_insecure))
+        if not retry_on_errors:
+            # The constructor itself fetches server settings.
+            kwargs["retry_on_errors"] = False
         return zulip.Client(**kwargs)
 
     def _close_zulip_http_session(self, client: Any) -> None:
@@ -979,6 +986,7 @@ class ZulipAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         """Stop the event queue, cancel background tasks, and close the client."""
         self._closing = True
+        self._resolution_turns = {}
         self._model_picker_state.clear()
         self._event_generation += 1
         self._shutdown_event.set()  # Wake up the event thread immediately.
@@ -1016,6 +1024,19 @@ class ZulipAdapter(BasePlatformAdapter):
         self._mark_disconnected()
         logger.info("Zulip: disconnected")
 
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        # Reload replaces the hook module, but the connected adapter survives.
+        from .topic_resolution import start
+
+        start(self, event)
+        await super().on_processing_start(event)
+
+    async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
+        from .topic_resolution import finish
+
+        finish(self, event)
+        await super().on_processing_complete(event, outcome)
+
     async def send(
         self,
         chat_id: str,
@@ -1027,27 +1048,31 @@ class ZulipAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=True)
 
+        outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
         delivery = (metadata or {}).get("_zulip_approval_delivery")
         if isinstance(delivery, _ApprovalDelivery) and content == _approval_command_block(
             delivery.command
         ):
             chunks = _approval_command_chunks(delivery.command)
-            result = await self._send_chunks(chat_id, chunks, reply_to, metadata)
+            result = await self._send_chunks(outbound_chat_id, chunks, reply_to)
             if result.success:
                 delivery.result = result
             return result
 
+        from .topic_resolution import withhold
+
+        if withhold(self, outbound_chat_id, content):
+            return SendResult(success=True)
+
         chunks = self.truncate_message(self.format_message(content), MAX_MESSAGE_LENGTH)
-        return await self._send_chunks(chat_id, chunks, reply_to, metadata)
+        return await self._send_chunks(outbound_chat_id, chunks, reply_to)
 
     async def _send_chunks(
         self,
-        chat_id: str,
+        outbound_chat_id: str,
         chunks: list[str],
         reply_to: Optional[str],
-        metadata: Optional[dict[str, Any]],
     ) -> SendResult:
-        outbound_chat_id = self._metadata_adjusted_chat_id(chat_id, metadata)
         last_id = None
         for chunk in chunks:
             result = await asyncio.to_thread(
@@ -1211,6 +1236,10 @@ class ZulipAdapter(BasePlatformAdapter):
         message ID already identifies the message to edit, so both keyword
         arguments are accepted for compatibility and intentionally ignored.
         """
+        from .topic_resolution import withhold
+
+        if withhold(self, chat_id, content):
+            return SendResult(success=True, message_id=message_id)
         if not self._client or not message_id:
             return SendResult(success=False, error="Not supported")
 
@@ -1377,10 +1406,9 @@ class ZulipAdapter(BasePlatformAdapter):
             )
 
         command_result = await self._send_chunks(
-            chat_id=prompt.chat_id,
+            outbound_chat_id=self._metadata_adjusted_chat_id(prompt.chat_id, prompt.metadata),
             chunks=chunks,
             reply_to=receipt.message_id if receipt is not None else None,
-            metadata=prompt.metadata,
         )
         if not command_result.success:
             return command_result
@@ -2768,6 +2796,7 @@ class ZulipAdapter(BasePlatformAdapter):
             user_id=user_id,
             user_name=user_name,
             chat_topic=chat_topic,
+            message_id=msg_id,
         )
 
         # Download uploads from the TRIGGERING message. Parsed from raw message
@@ -3070,6 +3099,9 @@ def interactive_setup() -> None:
 
 def register(ctx) -> None:
     """Plugin entry point — called by the Hermes plugin system."""
+    from .topic_resolution import register as register_resolution
+
+    resolution_hint = register_resolution(ctx)
     ctx.register_platform(
         name="zulip",
         label="Zulip",
@@ -3100,7 +3132,7 @@ def register(ctx) -> None:
             "(traditional $...$, \\(...\\), \\[...\\], and multi-line $$...$$ "
             "are also accepted and converted automatically). "
             "In streams, stay on the current topic unless the user explicitly "
-            "asks to move elsewhere."
+            "asks to move elsewhere." + resolution_hint
         ),
     )
 
