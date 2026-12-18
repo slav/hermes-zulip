@@ -52,17 +52,20 @@ def zulip_tls(extra: dict | None = None) -> tuple[str, bool]:
     )
 
 def client_tls_kwargs(cert_bundle: str, insecure: bool) -> dict:
-    """Keyword args for ``zulip.Client``.
+    """Pin the profile's TLS settings for ``zulip.Client``.
 
-    Always pass ``insecure``: when it is omitted the SDK reads
-    ``ZULIP_ALLOW_INSECURE`` from the process env itself, which ignores the
-    profile scope and rejects anything but "true"/"false" (so "0" or "no",
-    which we accept, would stop the client being built).
+    The SDK fills omitted options from the process environment or zuliprc,
+    bypassing profile isolation. It rejects an empty bundle path, so pass
+    Requests' default CA file when the profile has no custom bundle.
+    Pass the parsed flag too: the SDK rejects values like "no" and "0"
+    in ZULIP_ALLOW_INSECURE that the plugin accepts.
     """
-    kwargs: dict = {"insecure": bool(insecure)}
-    if cert_bundle:
-        kwargs["cert_bundle"] = cert_bundle
-    return kwargs
+    from requests.utils import DEFAULT_CA_BUNDLE_PATH
+
+    return {
+        "cert_bundle": cert_bundle or DEFAULT_CA_BUNDLE_PATH,
+        "insecure": bool(insecure),
+    }
 
 
 def httpx_verify(cert_bundle: str, insecure: bool):
