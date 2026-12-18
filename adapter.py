@@ -2837,7 +2837,8 @@ async def _standalone_send_zulip(
     event-queue connection required. A media failure is reported in
     ``warnings`` so the digest still lands.
     """
-    if not check_zulip_requirements(pconfig):
+    # Both setup steps can resolve profile secrets from disk or external sources.
+    if not await asyncio.to_thread(check_zulip_requirements, pconfig):
         return {
             "error": (
                 "Zulip SDK or credentials are unavailable. Configure "
@@ -2846,7 +2847,7 @@ async def _standalone_send_zulip(
             )
         }
 
-    adapter = ZulipAdapter(pconfig)
+    adapter = await asyncio.to_thread(ZulipAdapter, pconfig)
     # ``send()`` treats ``_client is not None`` as the connected guard. Standalone
     # sends do not run the long-polling event queue, so mark the adapter ready
     # without sharing a live event client. Uploads use ``_build_send_client()``.

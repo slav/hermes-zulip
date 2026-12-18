@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sys
@@ -33,6 +34,18 @@ def _current_zulip_session_user() -> tuple[Optional[str], Optional[str], Optiona
     name = get_session_env("HERMES_SESSION_USER_NAME", "").strip()
     profile = get_session_env("HERMES_SESSION_PROFILE", "").strip()
     return email or None, name or email or None, profile or None
+
+
+def _resolve_topic_stream(stream: str) -> tuple[int, Any, Any]:
+    """Run in a worker: even constructing the SDK client fetches server settings."""
+    from .search_tool import _zulip_client
+
+    site_url, bot_email, api_key, config, send_config = _load_zulip_tool_config()
+    client = _zulip_client(site_url, bot_email, api_key, send_config)
+    result = client.get_stream_id(stream)
+    if result.get("result") != "success" or result.get("stream_id") is None:
+        raise ValueError(result.get("msg") or f"Zulip stream {stream!r} was not found")
+    return int(result["stream_id"]), config, send_config
 
 
 def _load_zulip_tool_config() -> tuple[str, str, str, Any, Any]:
@@ -225,16 +238,9 @@ async def zulip_send_topic_message(
     owner_name = current_name if owner_email == current_email and current_name else owner_email
 
     try:
-        import zulip
         from .adapter import _standalone_send_zulip
-        from .search_tool import _zulip_client
 
-        site_url, bot_email, api_key, config, send_config = _load_zulip_tool_config()
-        client = _zulip_client(site_url, bot_email, api_key, send_config)
-        stream_result = client.get_stream_id(stream)
-        if stream_result.get("result") != "success" or stream_result.get("stream_id") is None:
-            raise ValueError(stream_result.get("msg") or f"Zulip stream {stream!r} was not found")
-        stream_id = int(stream_result["stream_id"])
+        stream_id, config, send_config = await asyncio.to_thread(_resolve_topic_stream, stream)
 
         result = await _standalone_send_zulip(send_config, f"{stream_id}:{topic}", message)
         if not isinstance(result, dict) or not result.get("success"):
@@ -253,7 +259,8 @@ async def zulip_send_topic_message(
         "message_id": str(result.get("message_id") or ""),
     }
     try:
-        response["session_id"] = _seed_topic_session(
+        response["session_id"] = await asyncio.to_thread(
+            _seed_topic_session,
             config=config,
             stream_id=stream_id,
             stream_name=stream,
