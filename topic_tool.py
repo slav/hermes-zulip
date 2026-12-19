@@ -96,9 +96,6 @@ def _persistence_for_profile(profile: Optional[str]):
 def _topic_sessions_per_user(config: Any, profile: Optional[str]) -> bool:
     """Zulip topics are stream chat IDs, not gateway threads."""
     from agent.secret_scope import is_multiplex_active
-    from gateway import config_loader
-    from gateway.config import _coerce_bool
-    from hermes_constants import get_routing_process_hermes_home
 
     if not profile or not is_multiplex_active():
         return config.group_sessions_per_user
@@ -112,11 +109,18 @@ def _topic_sessions_per_user(config: Any, profile: Optional[str]) -> bool:
 
     # No in-process runner: read the launch settings without switching profiles
     # or applying another profile's platform and environment overrides.
+    from gateway import config_loader
+    from gateway.config import GatewayConfig
+    from hermes_constants import get_routing_process_hermes_home
+
     home = get_routing_process_hermes_home()
     settings = config_loader.load_legacy_gateway_json(home)
     layer = config_loader.read_yaml_layers(home)
     config_loader.bridge_toplevel_keys(layer, layer.get("gateway"), settings)
-    return _coerce_bool(settings.get("group_sessions_per_user"), True)
+    # Match the gateway's session keys without depending on its private bool parser.
+    return GatewayConfig.from_dict(
+        {"group_sessions_per_user": settings.get("group_sessions_per_user")}
+    ).group_sessions_per_user
 
 
 def _seed_topic_session(
