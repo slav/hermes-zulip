@@ -115,7 +115,7 @@ def test_bound_gateway_namespace_survives_secondary_config_reload(
 
 
 @pytest.fixture
-def multiplexed_gateway(delivery, tmp_path, monkeypatch, per_user, in_process):
+def multiplexed_gateway(delivery, tmp_path, monkeypatch, per_user, yaml_per_user, in_process):
     secondary, posts, _ = delivery
     secondary.group_sessions_per_user = not per_user
     team = get_profile_dir("team")
@@ -123,7 +123,7 @@ def multiplexed_gateway(delivery, tmp_path, monkeypatch, per_user, in_process):
     (team / "profile.yaml").touch()
 
     (tmp_path / "config.yaml").write_text(
-        f"multiplex_profiles: true\ngroup_sessions_per_user: {per_user}\n"
+        f"multiplex_profiles: true\ngroup_sessions_per_user: {yaml_per_user}\n"
     )
     primary = load_gateway_config(strict=True)
     assert primary.multiplex_profiles and primary.group_sessions_per_user is per_user
@@ -156,7 +156,11 @@ def multiplexed_gateway(delivery, tmp_path, monkeypatch, per_user, in_process):
 
 
 @pytest.mark.parametrize("in_process", [False, True], ids=["files", "runner"])
-@pytest.mark.parametrize("per_user", [True, False], ids=["per-user", "shared"])
+@pytest.mark.parametrize(
+    ("per_user", "yaml_per_user"),
+    [(True, "true"), (False, "false"), (True, '"on"'), (False, '"off"')],
+    ids=["per-user", "shared", "quoted-on", "quoted-off"],
+)
 @pytest.mark.parametrize("existing", [True, False], ids=["existing", "new"])
 def test_secondary_topic_uses_gateway_isolation(multiplexed_gateway, existing):
     gateway, store, posts = multiplexed_gateway
