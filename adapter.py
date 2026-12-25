@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from gateway.bot_loop_guard import configured_bot_user
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     BasePlatformAdapter,
@@ -56,6 +57,16 @@ from gateway.platforms._shared import (
 from .attachments import download_zulip_upload, extract_upload_paths
 from .credentials import client_tls_kwargs, config_flag, config_number, config_text, httpx_verify
 from .mentions import addressed_command, render_mentions
+
+try:
+    from gateway.approval_actor import picker_refusal
+except ImportError:
+    picker_refusal = None  # Older gateways can still use the text listing.
+
+try:
+    from gateway.platforms.helpers import authorization_ready
+except ImportError:
+    authorization_ready = None  # Older gateways only have the synchronous sender check.
 
 logger = logging.getLogger(__name__)
 
@@ -466,6 +477,12 @@ def _parse_model_picker_token(content: str) -> Optional[dict[str, Any]]:
     if text.endswith(":back"):
         return {"kind": "back"}
     return {"kind": "cancel"}
+
+
+def _has_model_picker_opener(callback: Any) -> bool:
+    authority = getattr(callback, "prompt_authority", None)
+    requester = authority.get("requester_id") if isinstance(authority, dict) else None
+    return isinstance(requester, str) and bool(requester.strip())
 
 
 def _picker_page(items: list, page: int, size: int = _MODEL_PICKER_PAGE) -> tuple[list, int, int]:
@@ -1461,11 +1478,13 @@ class ZulipAdapter(BasePlatformAdapter):
         """
         if not self._client:
             return SendResult(success=False, error="Not connected")
+        if picker_refusal is None or not _has_model_picker_opener(on_model_selected):
+            return SendResult(success=False, error="Model picker opener unavailable")
         usable = [p for p in (providers or []) if p.get("slug")]
         if not usable:
             return SendResult(success=False, error="No providers")
         key = str(chat_id)
-        self._model_picker_state[key] = {
+        state = {
             "providers": usable,
             "current_model": current_model or "",
             "current_provider": current_provider or "",
@@ -1477,8 +1496,9 @@ class ZulipAdapter(BasePlatformAdapter):
             "model_list": [],
             "expires_at": time.time() + _MODEL_PICKER_TTL_SECONDS,
         }
+        self._model_picker_state[key] = state
         result = await self._send_provider_picker_page(key, 0)
-        if not result.success:
+        if not result.success and self._model_picker_state.get(key) is state:
             self._model_picker_state.pop(key, None)
         return result
 
@@ -1576,21 +1596,41 @@ class ZulipAdapter(BasePlatformAdapter):
         )
 
     async def _consume_model_picker_reply(
-        self, chat_id: str, content: str, sender_email: str = ""
+        self, chat_id: str, chat_type: str, content: str, sender_email: str
     ) -> bool:
         """Handle a zform click. True means the message must not reach the agent."""
-        del sender_email  # clicks are chat-scoped; the token is not a hidden callback
         action = _parse_model_picker_token(content)
         if action is None:
             return False
         key = str(chat_id)
         state = self._model_picker_state.get(key)
-        if state is None or time.time() > float(state.get("expires_at") or 0):
+        if state is None:
+            # Without picker state there is no established authority to send a notice.
+            # Never turn an untrusted click into chat output.
+            return True
+        if authorization_ready is not None:
+            await authorization_ready(self)
+            if self._model_picker_state.get(key) is not state:
+                return True
+        # A picker reply skips the mention gate, not the gateway's sender policy.
+        if self._is_sender_authorized(
+            sender_email, chat_type, key, is_bot=configured_bot_user(self.config, sender_email)
+        ) is not True:
+            return True
+        callback = state.get("on_model_selected")
+        # The shared helper deliberately allows unbound callbacks on other platforms.
+        if (
+            picker_refusal is None
+            or not _has_model_picker_opener(callback)
+            or picker_refusal(callback, sender_email, extra=self.config.extra) is not None
+        ):
+            return True
+        if time.time() > float(state.get("expires_at") or 0):
             self._model_picker_state.pop(key, None)
             await self.send(
                 key,
                 "That model picker expired. Run `/model` again.",
-                metadata=(state or {}).get("metadata"),
+                metadata=state.get("metadata"),
             )
             return True
         self._touch_model_picker(state)
@@ -1610,8 +1650,8 @@ class ZulipAdapter(BasePlatformAdapter):
         if kind == "provider":
             shown, _page, _pages = _picker_page(state["providers"], action["page"])
             if action["index"] >= len(shown):
-                await self.send(key, "That choice is no longer valid. Run `/model` again.", metadata=state.get("metadata"))
                 self._model_picker_state.pop(key, None)
+                await self.send(key, "That choice is no longer valid. Run `/model` again.", metadata=state.get("metadata"))
                 return True
             provider = shown[action["index"]]
             models = [str(model_id) for model_id in (provider.get("models") or []) if model_id]
@@ -1633,12 +1673,11 @@ class ZulipAdapter(BasePlatformAdapter):
             return True
         shown, _page, _pages = _picker_page(list(state.get("model_list") or []), action["page"])
         if action["index"] >= len(shown):
-            await self.send(key, "That choice is no longer valid. Run `/model` again.", metadata=state.get("metadata"))
             self._model_picker_state.pop(key, None)
+            await self.send(key, "That choice is no longer valid. Run `/model` again.", metadata=state.get("metadata"))
             return True
         model_id = shown[action["index"]]
         provider_slug = str(state.get("selected_provider") or "")
-        callback = state.get("on_model_selected")
         metadata = state.get("metadata")
         self._model_picker_state.pop(key, None)
         try:
@@ -2706,7 +2745,7 @@ class ZulipAdapter(BasePlatformAdapter):
 
             # Picker clicks are plain messages and usually omit @mention.
             # Consume them before the mention gate so stream topics still work.
-            if await self._consume_model_picker_reply(chat_id, content, sender_email):
+            if await self._consume_model_picker_reply(chat_id, chat_type, content, sender_email):
                 return
 
             # Determine if this stream requires a mention.
@@ -2766,7 +2805,7 @@ class ZulipAdapter(BasePlatformAdapter):
             user_id = sender_email
             user_name = sender_full_name
 
-            if await self._consume_model_picker_reply(chat_id, content, sender_email):
+            if await self._consume_model_picker_reply(chat_id, chat_type, content, sender_email):
                 return
 
             # Cache sender email -> user_id for DM typing.
